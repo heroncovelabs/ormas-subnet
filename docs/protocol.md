@@ -528,6 +528,17 @@ for firm), `limit_usd` (nullable; the accepted ceiling for a limit offer, null f
 firm). Legacy leases without offer fields decode with `bid_id=null`,
 `offer_kind="firm"`, `estimate_usd=null` and `limit_usd=null`.
 
+A claim may send `include_service_level: true` to request the lease's
+`service_level` (`standard` or `protected`), derived from the gateway's stored
+job authority. Without that opt-in the field is absent, including on re-serve,
+so older decoders receive unchanged lease bytes. A Protected-capable shell asks
+on every claim and retains the statement with the lease. A capable shell refuses
+a missing statement before clone or upload, including on every upload retry;
+it cannot use a pre-A0 gateway. Deploy the gateway before the capable shell.
+A `protected` statement
+cannot be downgraded by a draft credential: such a draft refuses before clone or
+upload, as does a Protected statement on a shell without Protected capability.
+
 `task_id` is one bounded ASCII path component: 1–128 characters, starts and
 ends with an ASCII letter or digit, and otherwise contains only letters,
 digits, `.`, `_`, or `-`. The lease and draft in one successful claim must

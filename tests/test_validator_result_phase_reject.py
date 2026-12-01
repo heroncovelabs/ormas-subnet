@@ -7,10 +7,11 @@ import subprocess
 from ormas_subnet import skeleton
 from ormas_subnet import validator as module
 
-from tests.test_validator_public_execution import assignment
+from tests.test_validator_public_execution import build_public_assignment
 
 
-def test_public_result_exit_and_verify_timeout_return_reject(tmp_path, monkeypatch, assignment):
+def test_public_result_exit_and_verify_timeout_return_reject(tmp_path, monkeypatch):
+    assignment = build_public_assignment(tmp_path)
     instance = module.ValidatorDaemon(
         None, module.ValidatorConfig(tmp_path / 'checkouts'), lambda digest: digest,
     )

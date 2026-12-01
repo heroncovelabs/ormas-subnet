@@ -21,20 +21,26 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import warnings
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from httpx import HTTPError
 
-from ._trusted_tools import TrustedExecutableUnavailable, trusted_executable
+from ._trusted_tools import (
+    TrustedExecutableUnavailable,
+    trusted_executable,
+    trusted_path_directory_for,
+)
 from ._workdir import contained_workdir
 from .client import (
     OrmasGatewayError,
@@ -69,6 +75,7 @@ __all__ = [
 # published branches use refs/heads/…; a no-push dry run records a local: pseudo-ref.
 _RESULT_REF_HEADS = "refs/heads/ormas/job/"
 _RESULT_REF_LOCAL = "local:ormas/job/"
+_RESULT_REF_ARTIFACT = "ormas-artifact:"
 
 # Registration/lease defaults returned authoritatively by the gateway at
 # /api/runner/v1/registrations (runner_api.py: POLL_INTERVAL_S, LEASE_TTL_S,
@@ -223,6 +230,110 @@ def _without_legacy_error(capture: Mapping[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in capture.items() if key != "error"}
 
 
+_GIT_VALUE_GLOBAL_OPTS = frozenset({
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env",
+})
+_GIT_NETWORK_SUBCOMMANDS = frozenset({"fetch", "push", "pull", "ls-remote", "clone"})
+_GIT_REPO_NETWORK_SUBCOMMANDS = frozenset({"fetch", "push", "pull", "ls-remote"})
+_UNSAFE_REPO_GIT_CORE_KEYS = frozenset({"sshcommand", "gitproxy", "askpass"})
+_UNSAFE_REPO_GIT_HTTP_KEYS = frozenset({
+    "proxy",
+    "followredirects",
+    "curloptresolve",
+    "extraheader",
+    "sslverify",
+    "sslcainfo",
+    "sslcapath",
+})
+_UNSAFE_REPO_GIT_REMOTE_KEYS = frozenset({"proxy", "uploadpack", "receivepack"})
+
+
+def _git_subcommand(args: Sequence[str]) -> str | None:
+    """Return the Git subcommand name from ``args``, skipping global flags."""
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--":
+            return args[idx + 1] if idx + 1 < len(args) else None
+        if tok in _GIT_VALUE_GLOBAL_OPTS:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        return tok
+    return None
+
+
+def _unsafe_repo_git_config_reason(key: str, value: str) -> str | None:
+    """Return a refusal reason if a repo-scoped Git config entry alters transport or includes."""
+    parts = key.split(".")
+    if len(parts) < 2:
+        return None
+    section = parts[0].lower()
+    var = parts[-1].lower()
+    if section in ("include", "includeif"):
+        return "repository config contains disallowed include directive"
+    if section == "url" and var in ("insteadof", "pushinsteadof"):
+        return "repository config contains disallowed url rewrite rule"
+    if section == "core" and var in _UNSAFE_REPO_GIT_CORE_KEYS:
+        return f"repository config contains disallowed transport override {key!r}"
+    if section == "protocol" and var == "allow":
+        return f"repository config contains disallowed transport override {key!r}"
+    if section == "http" and var in _UNSAFE_REPO_GIT_HTTP_KEYS:
+        return f"repository config contains disallowed transport override {key!r}"
+    if section == "remote" and var in _UNSAFE_REPO_GIT_REMOTE_KEYS:
+        return f"repository config contains disallowed transport override {key!r}"
+    if section == "credential" and var == "helper" and value.strip():
+        return f"repository config contains disallowed transport override {key!r}"
+    return None
+
+
+def _inspect_repo_config(workdir: Path) -> list[tuple[str, str]]:
+    """Inspect all effective repo-scoped Git config (local + worktree) and fail closed."""
+    try:
+        git = trusted_executable("git")
+    except TrustedExecutableUnavailable as exc:
+        raise GitError("trusted git executable unavailable") from exc
+    inspect_env = {
+        "PATH": str(git.parent),
+        "HOME": "/nonexistent",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    listing = subprocess.run(
+        [str(git), "-C", str(workdir), "config", "--list", "--includes", "--show-scope", "-z"],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="surrogateescape",
+        env=inspect_env,
+    )
+    if listing.returncode != 0:
+        raise GitError("failed to inspect effective repository config")
+    raw = listing.stdout
+    entries: list[tuple[str, str]] = []
+    if raw:
+        if not raw.endswith("\x00"):
+            raise GitError("repository config listing was not NUL terminated")
+        tokens = raw[:-1].split("\x00")
+        if len(tokens) % 2 != 0:
+            raise GitError("malformed repository config scope listing")
+        for idx in range(0, len(tokens), 2):
+            scope = tokens[idx]
+            if scope not in ("local", "worktree"):
+                raise GitError(f"unexpected repository config scope {scope!r}")
+            key, _, value = tokens[idx + 1].partition("\n")
+            reason = _unsafe_repo_git_config_reason(key, value)
+            if reason is not None:
+                raise GitError(reason)
+            entries.append((key, value))
+    return entries
+
+
 def _run_git(args: Sequence[str], *, cwd: Path, env: Mapping[str, str] | None = None) -> str:
     try:
         git = trusted_executable("git")
@@ -231,6 +342,12 @@ def _run_git(args: Sequence[str], *, cwd: Path, env: Mapping[str, str] | None = 
     overrides = dict(env or {})
     if set(overrides) - {"GIT_SSH_COMMAND"}:
         raise GitError("unsupported git environment override")
+    subcmd = _git_subcommand(args)
+    if (
+        subcmd in _GIT_REPO_NETWORK_SUBCOMMANDS
+        and ((cwd / ".git").exists() or (cwd / "config").is_file())
+    ):
+        _inspect_repo_config(cwd)
     # Git receives no ambient service secrets, user configuration, proxy or
     # executable search path. The single call-site override is a generated,
     # job-scoped SSH command whose executable is independently vetted below.
@@ -247,7 +364,7 @@ def _run_git(args: Sequence[str], *, cwd: Path, env: Mapping[str, str] | None = 
     # replacement refs, hooks, fsmonitor commands or credential helpers that
     # alter the object view, execute code or acquire ambient authority.
     git_env["GIT_NO_REPLACE_OBJECTS"] = "1"
-    command_config = (
+    command_config: list[tuple[str, str]] = [
         ("core.hooksPath", os.devnull),
         ("core.fsmonitor", "false"),
         ("credential.helper", ""),
@@ -255,7 +372,13 @@ def _run_git(args: Sequence[str], *, cwd: Path, env: Mapping[str, str] | None = 
         ("user.name", "Ormas Reference Miner"),
         ("user.email", "reference-miner@ormas.invalid"),
         ("commit.gpgSign", "false"),
-    )
+    ]
+    if subcmd in _GIT_NETWORK_SUBCOMMANDS:
+        command_config.extend([
+            ("core.sshCommand", ""),
+            ("http.followRedirects", "false"),
+            ("http.proxy", ""),
+        ])
     git_env["GIT_CONFIG_COUNT"] = str(len(command_config))
     for index, (key, value) in enumerate(command_config):
         git_env[f"GIT_CONFIG_KEY_{index}"] = key
@@ -334,46 +457,184 @@ def _build_public_artifact(draft, workdir, result, target):
     return build_public_artifact(packet, workdir, result.result_commit, target)
 
 
-@contextmanager
-def _credential_git_env(credential: Mapping[str, Any] | None) -> Iterator[dict[str, str] | None]:
-    """Yield a GIT_SSH_COMMAND env for a job-scoped ssh_deploy_key, else None.
+# Pinned GitHub SSH host key (api.github.com/meta). Rotation requires a reviewed runtime update.
+_PINNED_GITHUB_HOST_KEY = (
+    "github.com ssh-ed25519 "
+    "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n"
+)
 
-    The private key is written to a 0600 file that exists only for the
-    duration of the ``with`` block. Never logs the key.
+_SSH_SCHEME_RE = re.compile(r"\A(?:ssh|git\+ssh|ssh\+git)://", re.IGNORECASE)
+_SSH_SCP_BRACKET_RE = re.compile(r"\A(?:[^\s/@:]+@)?\[([^\s\]/]+)\]:")
+_SSH_SCP_HOST_RE = re.compile(r"\A(?:[^\s/@:]+@)?([^\s/:@]+):")
+_WINDOWS_DRIVE_RE = re.compile(r"\A[A-Za-z]:(?:[\\/]|$)")
+
+
+def _has_scp_colon_before_slash(text: str) -> bool:
+    """Match Git's POSIX ``url_is_local_not_ssh``: ``:`` before the first ``/`` (outside ``://``)."""
+    if "://" in text:
+        return False
+    if os.name == "nt" and _WINDOWS_DRIVE_RE.match(text):
+        return False
+    colon = text.find(":")
+    if colon == -1:
+        return False
+    slash = text.find("/")
+    return slash == -1 or colon < slash
+
+
+def _parse_ssh_remote_host(url: str | None) -> tuple[bool, str | None]:
+    """Return ``(is_ssh, canonical_host_or_none)`` for every SSH spelling Git accepts.
+
+    Recognizes ``ssh://``, ``git+ssh://``, ``ssh+git://``, and every SCP-style
+    remote Git routes through SSH (any non-``://`` string with ``:`` before the
+    first ``/``; Windows drive paths are excluded only on Windows). Malformed
+    SSH remotes and non-default SSH ports return ``(True, None)`` so host-key
+    pinning fails closed.
     """
-    if not isinstance(credential, Mapping):
+    if not isinstance(url, str):
+        return False, None
+    text = url.strip()
+    if not text:
+        return False, None
+    if _SSH_SCHEME_RE.match(text):
+        normalized = "ssh://" + text.split("://", 1)[1]
+        parsed = urllib.parse.urlsplit(normalized)
+        try:
+            port = parsed.port
+        except ValueError:
+            return True, None
+        if port is not None and port != 22:
+            return True, None
+        host = (parsed.hostname or "").lower()
+        return True, (host or None)
+    if not _has_scp_colon_before_slash(text):
+        return False, None
+    bracket = _SSH_SCP_BRACKET_RE.match(text)
+    if bracket is not None:
+        return True, bracket.group(1).lower()
+    scp = _SSH_SCP_HOST_RE.match(text)
+    if scp is not None:
+        return True, scp.group(1).lower()
+    return True, None
+
+
+def _is_ssh_remote(url: str | None) -> bool:
+    is_ssh, _host = _parse_ssh_remote_host(url)
+    return is_ssh
+
+
+def _is_github_ssh_remote(url: str | None) -> bool:
+    is_ssh, host = _parse_ssh_remote_host(url)
+    return is_ssh and host == "github.com"
+
+
+@contextmanager
+def _credential_git_env(
+    credential: Mapping[str, Any] | None,
+    *,
+    repo_url: str | None = None,
+) -> Iterator[dict[str, str] | None]:
+    """Yield a pinned GIT_SSH_COMMAND env for SSH remotes and deploy keys.
+
+    Always pins the reviewed GitHub Ed25519 host key with
+    ``StrictHostKeyChecking=yes`` and ``GlobalKnownHostsFile=/dev/null`` for
+    GitHub SSH remotes (even without an explicit private key) and for every
+    ``ssh_deploy_key`` credential. Draft-supplied ``known_hosts`` overrides are
+    refused. Temporary key and ``known_hosts`` files are created 0600 and
+    removed on context exit.
+    """
+    private_key: str | None = None
+    if isinstance(credential, Mapping):
+        raw_hosts = credential.get("known_hosts")
+        if raw_hosts is not None and (not isinstance(raw_hosts, str) or raw_hosts.strip()):
+            raise GitError("draft known_hosts override is not allowed")
+        if credential.get("kind") == "ssh_deploy_key":
+            raw_key = credential.get("private_key")
+            if isinstance(raw_key, str) and raw_key:
+                private_key = raw_key
+
+    is_ssh = _is_ssh_remote(repo_url)
+    is_github_ssh = _is_github_ssh_remote(repo_url)
+    if is_ssh and not is_github_ssh:
+        raise GitError("unpinned SSH remote host is not allowed")
+
+    if private_key is None and not is_github_ssh:
         yield None
         return
-    if credential.get("kind") != "ssh_deploy_key":
-        yield None
-        return
-    private_key = credential.get("private_key")
-    if not isinstance(private_key, str) or not private_key:
-        yield None
-        return
+
     with tempfile.TemporaryDirectory(prefix="ormas-job-key-") as key_dir:
-        path = os.path.join(key_dir, "id_job")
         hosts = os.path.join(key_dir, "known_hosts")
         try:
             ssh = trusted_executable("ssh")
         except TrustedExecutableUnavailable as exc:
             raise GitError("trusted ssh executable unavailable") from exc
-        for target, payload in ((path, private_key), (hosts, "")):
+
+        files_to_write: list[tuple[str, str]] = [(hosts, _PINNED_GITHUB_HOST_KEY)]
+        key_path: str | None = None
+        if private_key is not None:
+            key_path = os.path.join(key_dir, "id_job")
+            files_to_write.insert(0, (key_path, private_key))
+
+        for target, payload in files_to_write:
             fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
-                if payload:
-                    body = payload if payload.endswith("\n") else payload + "\n"
-                    os.write(fd, body.encode())
+                body = payload if payload.endswith("\n") else payload + "\n"
+                os.write(fd, body.encode())
             finally:
                 os.close(fd)
-        yield {"GIT_SSH_COMMAND": shlex.join([
-            str(ssh), "-F", os.devnull, "-i", path,
-            "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes",
-            "-o", "StrictHostKeyChecking=accept-new",
+
+        ssh_argv: list[str] = [str(ssh), "-F", os.devnull]
+        if key_path is not None:
+            ssh_argv.extend(["-i", key_path])
+        ssh_argv.extend([
+            "-o", "IdentityAgent=none",
+            "-o", "IdentitiesOnly=yes",
+            "-o", "StrictHostKeyChecking=yes",
             "-o", "UserKnownHostsFile=" + hosts,
             "-o", "GlobalKnownHostsFile=" + os.devnull,
             "-o", "BatchMode=yes",
-        ])}
+            "-o", "ProxyCommand=none",
+        ])
+        yield {"GIT_SSH_COMMAND": shlex.join(ssh_argv)}
+
+
+def _resolve_push_destination(
+    workdir: Path,
+    push_remote: str,
+) -> str:
+    """Inspect effective repo config (local + worktree) and resolve a push destination.
+
+    Always audits repo-scoped Git config (even when an explicit URL is passed)
+    because ``git -C workdir push`` reads both ``local`` and ``worktree``
+    config. Fails closed on includes, URL rewrites, unsafe transport overrides,
+    multi-valued/empty entries, or unresolved named remotes.
+    """
+    target = str(push_remote or "").strip()
+    if not target:
+        raise GitError("push remote is empty")
+
+    entries: list[tuple[str, str]] = []
+    if (workdir / ".git").exists() or (workdir / "config").is_file():
+        entries = _inspect_repo_config(workdir)
+
+    if "://" in target or target.startswith("/") or _is_ssh_remote(target):
+        return target
+
+    resolved: str | None = None
+    for key in (f"remote.{target}.pushurl", f"remote.{target}.url"):
+        values = [val.strip() for k, val in entries if k == key]
+        if not values:
+            continue
+        if len(values) > 1:
+            raise GitError(f"repository remote {target!r} has multiple {key} entries")
+        if not values[0]:
+            raise GitError(f"repository remote {target!r} has empty {key} entry")
+        if resolved is None:
+            resolved = values[0]
+    if resolved is not None:
+        return resolved
+
+    raise GitError(f"push remote {target!r} URL is not configured")
 
 
 def _build_receipt(lease_id: str, result: SolveResult) -> TaskReceipt:
@@ -461,10 +722,391 @@ def _split_verify_command(verify_command: str) -> tuple[list[str], dict[str, str
     return tokens, env_overrides
 
 
+_VERIFIER_BWRAP_HOST_ENV: dict[str, str] = {
+    "PATH": "/usr/bin:/bin",
+    "LANG": "C.UTF-8",
+}
+
+_VERIFIER_OVERRIDE_ENV_ALLOWLIST: frozenset[str] = frozenset({
+    "CI",
+    "LANG",
+    "LC_ALL",
+    "NO_COLOR",
+    "NODE_ENV",
+    "ORMAS_REVIEW_CALL",
+    "ORMAS_REVIEW_ROOT",
+    "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+    "PYTHONDONTWRITEBYTECODE",
+    "PYTHONUNBUFFERED",
+    "PYTHONUTF8",
+    "PYTHONWARNINGS",
+    "PYTHONPATH",
+    "TZ",
+})
+
+
+def _verifier_bwrap_path() -> str | None:
+    """Return vetted Linux bubblewrap path for network-none legacy verifier isolation, else None."""
+    if sys.platform != "linux":
+        return None
+    try:
+        bwrap = str(trusted_executable("bwrap"))
+    except TrustedExecutableUnavailable:
+        return None
+    try:
+        probe = subprocess.run(
+            [bwrap, "--unshare-all", "--die-with-parent", "--clearenv",
+             "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
+             "--", "/bin/true"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=dict(_VERIFIER_BWRAP_HOST_ENV),
+            timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return bwrap if probe.returncode == 0 else None
+
+
+_VERIFIER_SYSTEM_RO: tuple[str, ...] = (
+    "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32",
+)
+_VERIFIER_ETC_RO: tuple[str, ...] = (
+    "/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/hosts",
+    "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/localtime",
+    "/etc/ssl", "/etc/ca-certificates", "/etc/alternatives", "/etc/gitconfig",
+    "/etc/mime.types",
+)
+
+
+def _bwrap_verifier_argv(
+    bwrap_path: str,
+    argv: Sequence[str],
+    *,
+    cwd: Path,
+    sandbox_env: Mapping[str, str],
+    trusted_home: str | None = None,
+    trusted_venv: str | None = None,
+) -> list[str]:
+    cwd_resolved = str(cwd.resolve())
+    cmd: list[str] = [
+        bwrap_path,
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--cap-drop", "ALL",
+        "--clearenv",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--tmpfs", "/tmp",
+    ]
+    for path in _VERIFIER_SYSTEM_RO + _VERIFIER_ETC_RO:
+        cmd.extend(["--ro-bind-try", path, path])
+    if Path("/etc").is_dir():
+        for path in sorted(str(p) for p in Path("/etc").glob("python3*")):
+            cmd.extend(["--ro-bind-try", path, path])
+    seen_binds: set[str] = {cwd_resolved}
+    cmd.extend(["--bind", cwd_resolved, cwd_resolved, "--chdir", cwd_resolved])
+    if trusted_home and os.path.isdir(trusted_home):
+        home_resolved = str(Path(trusted_home).resolve())
+        if home_resolved not in seen_binds:
+            seen_binds.add(home_resolved)
+            cmd.extend(["--bind", home_resolved, home_resolved])
+    if trusted_venv and os.path.isdir(trusted_venv):
+        venv_resolved = str(Path(trusted_venv).resolve())
+        if venv_resolved not in seen_binds:
+            seen_binds.add(venv_resolved)
+            cmd.extend(["--ro-bind", venv_resolved, venv_resolved])
+    for key in sorted(sandbox_env):
+        value = sandbox_env[key]
+        if isinstance(value, str) and "\x00" not in key and "\x00" not in value:
+            cmd.extend(["--setenv", key, value])
+    cmd.extend(["--chmod", "0555", "/", "--remount-ro", "/"])
+    cmd.append("--")
+    cmd.extend(argv)
+    return cmd
+
+
+_PYTHON_INTERPRETER_NAME_RE = re.compile(r"^python(?:\d+(?:\.\d+)*[a-z]?)?$", re.IGNORECASE)
+
+
+def _is_within_workspace_root(target_real: str, root_real: str) -> bool:
+    try:
+        return os.path.commonpath((root_real, target_real)) == root_real
+    except ValueError:
+        return False
+
+
+def _is_python_interpreter_name(name: str) -> bool:
+    return bool(_PYTHON_INTERPRETER_NAME_RE.fullmatch(name))
+
+
+def _normalize_trusted_venv_interpreters(
+    interpreters: Iterable[str | Path] | None,
+) -> set[str]:
+    """Resolve provisioner-supplied Python interpreter path(s) to canonical realpaths."""
+    allowed: set[str] = set()
+    if interpreters is None:
+        return allowed
+    items: Iterable[str | Path] = (
+        (interpreters,) if isinstance(interpreters, (str, Path)) else interpreters
+    )
+    for item in items:
+        text = str(item).strip()
+        if not text or not os.path.isabs(text):
+            continue
+        if not _is_python_interpreter_name(os.path.basename(text)):
+            continue
+        exe_real = os.path.realpath(text)
+        if os.path.isfile(exe_real) and _is_python_interpreter_name(os.path.basename(exe_real)):
+            allowed.add(exe_real)
+    return allowed
+
+
+def _trusted_venv_base_interpreters(
+    venv_real: str,
+    *,
+    cwd_real: str | None = None,
+) -> set[str]:
+    """Return allowed realpath(s) for an external venv's base Python interpreter.
+
+    Never reads ``pyvenv.cfg`` when ``venv_real`` lies inside a miner-writable
+    workspace (``cwd_real``).
+    """
+    if cwd_real is not None and _is_within_workspace_root(venv_real, cwd_real):
+        return set()
+    pyvenv_cfg = os.path.join(venv_real, "pyvenv.cfg")
+    if os.path.islink(pyvenv_cfg) or not os.path.isfile(pyvenv_cfg):
+        return set()
+    parsed: dict[str, str] = {}
+    try:
+        with open(pyvenv_cfg, "r", encoding="utf-8", errors="strict") as handle:
+            for line in handle:
+                if "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip().lower()
+                value = value.strip()
+                if key and value:
+                    parsed[key] = value
+    except (OSError, UnicodeDecodeError):
+        return set()
+
+    allowed: set[str] = set()
+    for key in ("executable", "base-executable"):
+        exe = parsed.get(key)
+        if not exe or not os.path.isabs(exe):
+            continue
+        if not _is_python_interpreter_name(os.path.basename(exe)):
+            continue
+        exe_real = os.path.realpath(exe)
+        if os.path.isfile(exe_real) and _is_python_interpreter_name(os.path.basename(exe_real)):
+            allowed.add(exe_real)
+
+    # Older stdlib venv (<3.11) and uv omit ``executable`` and declare ``home``
+    # (optionally alongside ``version`` or ``version_info``).
+    if not allowed:
+        home = parsed.get("home")
+        if home and os.path.isabs(home) and os.path.isdir(home):
+            candidates: list[str] = ["python", "python3"]
+            version_text = parsed.get("version") or parsed.get("version_info") or ""
+            version_match = re.match(r"(\d+)\.(\d+)", version_text)
+            if version_match:
+                major, minor = version_match.group(1), version_match.group(2)
+                candidates.extend((
+                    f"python{major}",
+                    f"python{major}.{minor}",
+                    f"python{major}.{minor}t",
+                ))
+            else:
+                try:
+                    for entry in os.listdir(home):
+                        if _is_python_interpreter_name(entry) and entry not in candidates:
+                            candidates.append(entry)
+                except OSError:
+                    pass
+            for name in candidates:
+                cand = os.path.join(home, name)
+                if not os.path.isfile(cand):
+                    continue
+                cand_real = os.path.realpath(cand)
+                if os.path.isfile(cand_real) and _is_python_interpreter_name(os.path.basename(cand_real)):
+                    allowed.add(cand_real)
+    return allowed
+
+
+def _is_allowed_trusted_venv_symlink(
+    path: str,
+    target_real: str,
+    *,
+    cwd_real: str,
+    trusted_venv_real: str,
+    base_interpreters: set[str],
+) -> bool:
+    if _is_within_workspace_root(target_real, trusted_venv_real):
+        return True
+    if _is_within_workspace_root(target_real, cwd_real):
+        return True
+    venv_bin = os.path.join(trusted_venv_real, "bin")
+    return (
+        os.path.dirname(path) == venv_bin
+        and _is_python_interpreter_name(os.path.basename(path))
+        and target_real in base_interpreters
+    )
+
+
+def _reject_escaping_workspace_symlinks(
+    cwd: Path,
+    *,
+    trusted_venv: str | Path | None = None,
+    trusted_venv_interpreters: Iterable[str | Path] | None = None,
+) -> None:
+    """Walk ``cwd`` with ``followlinks=False`` and refuse escaping symlinks and hardlinks."""
+    cwd_real = os.path.realpath(str(cwd))
+    if not os.path.isdir(cwd_real):
+        return
+    trusted_venv_real: str | None = None
+    trusted_venv_inside_cwd = False
+    trusted_venv_base_interpreters: set[str] = set()
+    if trusted_venv is not None:
+        venv_text = str(trusted_venv).strip()
+        if venv_text:
+            venv_norm = os.path.normpath(venv_text)
+            if not os.path.islink(venv_norm) and os.path.isdir(venv_norm):
+                candidate_real = os.path.realpath(venv_norm)
+                pyvenv_cfg = os.path.join(candidate_real, "pyvenv.cfg")
+                if not os.path.islink(pyvenv_cfg) and os.path.isfile(pyvenv_cfg):
+                    trusted_venv_real = candidate_real
+                    trusted_venv_inside_cwd = _is_within_workspace_root(
+                        trusted_venv_real, cwd_real,
+                    )
+                    if trusted_venv_interpreters is not None:
+                        trusted_venv_base_interpreters = _normalize_trusted_venv_interpreters(
+                            trusted_venv_interpreters,
+                        )
+                    elif not trusted_venv_inside_cwd:
+                        trusted_venv_base_interpreters = _trusted_venv_base_interpreters(
+                            candidate_real, cwd_real=cwd_real,
+                        )
+
+    trusted_venv_bin_real: str | None = (
+        os.path.join(trusted_venv_real, "bin") if trusted_venv_real is not None else None
+    )
+
+    git_dir_candidate = os.path.join(cwd_real, ".git")
+    git_objects_candidate = os.path.join(git_dir_candidate, "objects")
+    git_objects_real: str | None = (
+        git_objects_candidate
+        if (
+            not os.path.islink(git_dir_candidate)
+            and os.path.isdir(git_dir_candidate)
+            and not os.path.islink(git_objects_candidate)
+            and os.path.isdir(git_objects_candidate)
+        )
+        else None
+    )
+
+    def _on_walk_error(err: OSError) -> None:
+        raise ValueError(f"workspace_unreadable:{err.filename or ''}") from err
+
+    linked_venv_rel: str | None = None
+    # Map (st_dev, st_ino) -> [seen_in_tree_count, max_st_nlink, example_non_exempt_rel]
+    hardlink_inodes: dict[tuple[int, int], list[Any]] = {}
+
+    for root, dirs, files in os.walk(
+        cwd_real, topdown=True, followlinks=False, onerror=_on_walk_error,
+    ):
+        for name in (*dirs, *files):
+            path = os.path.join(root, name)
+            try:
+                st = os.lstat(path)
+            except OSError as err:
+                raise ValueError(f"workspace_unreadable:{path}") from err
+            in_trusted_venv = (
+                trusted_venv_inside_cwd
+                and trusted_venv_real is not None
+                and _is_within_workspace_root(path, trusted_venv_real)
+            )
+            if stat.S_ISLNK(st.st_mode):
+                target_real = os.path.realpath(path)
+                if in_trusted_venv and trusted_venv_real is not None:
+                    if not _is_allowed_trusted_venv_symlink(
+                        path,
+                        target_real,
+                        cwd_real=cwd_real,
+                        trusted_venv_real=trusted_venv_real,
+                        base_interpreters=trusted_venv_base_interpreters,
+                    ):
+                        rel = os.path.relpath(path, cwd_real)
+                        raise ValueError(f"workspace_escaping_symlink:{rel}")
+                elif _is_within_workspace_root(target_real, cwd_real):
+                    continue
+                elif trusted_venv_real is not None and target_real == trusted_venv_real:
+                    if linked_venv_rel is None:
+                        linked_venv_rel = os.path.relpath(path, cwd_real)
+                else:
+                    rel = os.path.relpath(path, cwd_real)
+                    raise ValueError(f"workspace_escaping_symlink:{rel}")
+            elif stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                inode_key = (st.st_dev, st.st_ino)
+                in_trusted_venv_non_bin = in_trusted_venv and (
+                    trusted_venv_bin_real is None
+                    or not _is_within_workspace_root(path, trusted_venv_bin_real)
+                )
+                is_exempt = in_trusted_venv_non_bin or (
+                    git_objects_real is not None
+                    and _is_within_workspace_root(path, git_objects_real)
+                )
+                rel_opt = None if is_exempt else os.path.relpath(path, cwd_real)
+                entry = hardlink_inodes.get(inode_key)
+                if entry is None:
+                    hardlink_inodes[inode_key] = [1, st.st_nlink, rel_opt]
+                else:
+                    entry[0] += 1
+                    if st.st_nlink > entry[1]:
+                        entry[1] = st.st_nlink
+                    if rel_opt is not None and (entry[2] is None or rel_opt < entry[2]):
+                        entry[2] = rel_opt
+
+    escaping_hardlinks: list[str] = []
+    for seen_count, max_nlink, non_exempt_rel in hardlink_inodes.values():
+        if non_exempt_rel is not None and max_nlink > seen_count:
+            escaping_hardlinks.append(non_exempt_rel)
+    if escaping_hardlinks:
+        escaping_hardlinks.sort()
+        raise ValueError(f"workspace_hardlinked_file:{escaping_hardlinks[0]}")
+
+    if trusted_venv_real is not None and not trusted_venv_inside_cwd:
+        rel_prefix = linked_venv_rel or os.path.basename(trusted_venv_real)
+        for root, dirs, files in os.walk(
+            trusted_venv_real, topdown=True, followlinks=False, onerror=_on_walk_error,
+        ):
+            for name in (*dirs, *files):
+                path = os.path.join(root, name)
+                try:
+                    st = os.lstat(path)
+                except OSError as err:
+                    raise ValueError(f"workspace_unreadable:{path}") from err
+                if stat.S_ISLNK(st.st_mode):
+                    target_real = os.path.realpath(path)
+                    if not _is_allowed_trusted_venv_symlink(
+                        path,
+                        target_real,
+                        cwd_real=cwd_real,
+                        trusted_venv_real=trusted_venv_real,
+                        base_interpreters=trusted_venv_base_interpreters,
+                    ):
+                        rel_in_venv = os.path.relpath(path, trusted_venv_real)
+                        raise ValueError(
+                            f"workspace_escaping_symlink:{os.path.join(rel_prefix, rel_in_venv)}"
+                        )
+
+
 def _run_verify_command(
     verify_command: str, *, cwd: Path, path_prefix: str | None = None,
     evidence_identity=None, raise_setup_errors: bool = False,
     trusted_public_python: bool = False, timeout_s=None,
+    on_launch_error: Callable[[OSError], None] | None = None,
+    trusted_venv_interpreters: Iterable[str | Path] | None = None,
 ) -> int:
     """Run ``verify_command`` in ``cwd`` under a bounded, credential-free env.
 
@@ -480,12 +1122,18 @@ def _run_verify_command(
     Validated public verifier commands set ``trusted_public_python`` so their
     leading ``python3`` is replaced with an operator-vetted absolute system
     interpreter and the inherited ``PATH`` cannot choose the verifier process.
+    Legacy non-public verifier commands require an unprivileged network-none
+    sandbox (``bwrap --unshare-all``) with clean host environment and
+    allowlisted in-sandbox ``--setenv`` bindings, failing closed when isolation
+    is unavailable.
     Validators set ``raise_setup_errors`` to distinguish a command that never
     launched from a real verifier that returned the same numeric exit code.
     ``timeout_s`` is an optional wall-clock bound. ``None`` leaves the
     ``subprocess.run`` call without a ``timeout`` keyword (the legacy path).
     Any other value is passed through as ``timeout``; ``TimeoutExpired``
     propagates to the caller instead of becoming an exit code.
+    ``on_launch_error`` receives the caught exception once only when
+    ``subprocess.run`` raises ``OSError``, before the existing error handling.
     """
     try:
         argv, env_overrides = _split_verify_command(verify_command)
@@ -494,6 +1142,8 @@ def _run_verify_command(
             raise ValueError("invalid_verifier_command") from exc
         return 1
     trusted_python: Path | None = None
+    bwrap_path: str | None = None
+    trusted_venv: str | None = None
     if trusted_public_python:
         # This mode is used only after the generated public execution contract
         # has been reconstructed and validated.  Keep that boundary explicit:
@@ -510,43 +1160,99 @@ def _run_verify_command(
                 raise ValueError("trusted_verifier_python_unavailable") from exc
             return 127
         argv[0] = str(trusted_python)
+    else:
+        for key, value in env_overrides.items():
+            if key not in _VERIFIER_OVERRIDE_ENV_ALLOWLIST or "\x00" in value or "\n" in value or "\r" in value:
+                if raise_setup_errors:
+                    raise ValueError(f"disallowed_verifier_env:{key}")
+                return 1
+        if path_prefix is not None:
+            trusted_venv = os.path.dirname(os.path.normpath(path_prefix))
+            if trusted_venv_interpreters is None:
+                trusted_venv_interpreters = getattr(path_prefix, "trusted_interpreters", None)
+    try:
+        _reject_escaping_workspace_symlinks(
+            cwd,
+            trusted_venv=trusted_venv,
+            trusted_venv_interpreters=trusted_venv_interpreters,
+        )
+    except ValueError:
+        if raise_setup_errors:
+            raise
+        return 98
+    if not trusted_public_python:
+        bwrap_path = _verifier_bwrap_path()
+        if not bwrap_path:
+            if raise_setup_errors:
+                raise ValueError("verifier_sandbox_unavailable")
+            return 98
     with tempfile.TemporaryDirectory(prefix="ormas-verify-home-") as scratch_home:
         env: dict[str, str] = {}
         if trusted_python is not None:
-            env["PATH"] = str(trusted_python.parent)
+            path_parts: list[str] = []
+            docker_dir = trusted_path_directory_for(
+                "docker",
+                forbidden_shadows=("git", "python3", "python", "sh"),
+            )
+            if docker_dir is not None and str(docker_dir) != str(trusted_python.parent):
+                path_parts.append(str(docker_dir))
+            path_parts.append(str(trusted_python.parent))
+            env["PATH"] = os.pathsep.join(path_parts)
         elif path_prefix is not None:
             env["PATH"] = path_prefix + os.pathsep + os.environ.get("PATH", "")
-            env["VIRTUAL_ENV"] = os.path.dirname(path_prefix)
+            env["VIRTUAL_ENV"] = trusted_venv
         else:
             path = os.environ.get("PATH")
             if path:
                 env["PATH"] = path
-        env["HOME"] = scratch_home
+        env["HOME"] = "/tmp" if bwrap_path is not None else scratch_home
         lang = os.environ.get("LANG")
         if lang:
             env["LANG"] = lang
-        scratch_root = os.environ.get("ORMAS_VERIFIER_SCRATCH_DIR")
-        if scratch_root:
-            # The verifier runtime's scratch root is tempfile.gettempdir(), steered by TMPDIR.
-            env["ORMAS_VERIFIER_SCRATCH_DIR"] = scratch_root
-            env["TMPDIR"] = scratch_root
-        if "ORMAS_VERIFIER_PACKAGE_CACHE" in os.environ:
-            env["ORMAS_VERIFIER_PACKAGE_CACHE"] = os.environ["ORMAS_VERIFIER_PACKAGE_CACHE"]
+        if bwrap_path is not None:
+            env["TMPDIR"] = "/tmp"
+        else:
+            scratch_root = os.environ.get("ORMAS_VERIFIER_SCRATCH_DIR")
+            if scratch_root:
+                # The verifier runtime's scratch root is tempfile.gettempdir(), steered by TMPDIR.
+                env["ORMAS_VERIFIER_SCRATCH_DIR"] = scratch_root
+                env["TMPDIR"] = scratch_root
+            if "ORMAS_VERIFIER_PACKAGE_CACHE" in os.environ:
+                env["ORMAS_VERIFIER_PACKAGE_CACHE"] = os.environ["ORMAS_VERIFIER_PACKAGE_CACHE"]
+        # Apply allowlisted overrides only to the inside-sandbox env, never to bwrap's host env.
         env.update(env_overrides)
         try:
             with verification_call(verify_command, env, cwd=cwd,
                                    identity=evidence_identity) as bound_env:
+                if bwrap_path is not None:
+                    exec_argv = _bwrap_verifier_argv(
+                        bwrap_path,
+                        argv,
+                        cwd=cwd,
+                        sandbox_env=bound_env,
+                        trusted_home=None,
+                        trusted_venv=trusted_venv,
+                    )
+                    exec_env = dict(_VERIFIER_BWRAP_HOST_ENV)
+                else:
+                    exec_argv = argv
+                    exec_env = bound_env
                 # None keeps today's unbounded run: the keyword is omitted, not
                 # passed as timeout=None. A hit propagates TimeoutExpired.
-                if timeout_s is None:
-                    proc = subprocess.run(
-                        argv, cwd=str(cwd), env=bound_env, capture_output=True, text=True,
-                    )
-                else:
-                    proc = subprocess.run(
-                        argv, cwd=str(cwd), env=bound_env, capture_output=True, text=True,
-                        timeout=timeout_s,
-                    )
+                try:
+                    if timeout_s is None:
+                        proc = subprocess.run(
+                            exec_argv, cwd=str(cwd), env=exec_env, capture_output=True, text=True,
+                        )
+                    else:
+                        proc = subprocess.run(
+                            exec_argv, cwd=str(cwd), env=exec_env, capture_output=True, text=True,
+                            timeout=timeout_s,
+                        )
+                except OSError as exc:
+                    if on_launch_error is not None:
+                        on_launch_error(exc)
+                    raise
         except ValueError:
             if raise_setup_errors:
                 raise
@@ -852,7 +1558,7 @@ class MinerSkeleton:
         if not source:
             raise GitError("legacy job has no clone repository; supply --repo-url "
                            "or a job repository with its credential")
-        with _credential_git_env(getattr(draft, "repo_credential", None)) as env:
+        with _credential_git_env(getattr(draft, "repo_credential", None), repo_url=source) as env:
             _run_git(["clone", source, str(workdir)], cwd=workdir.parent, env=env)
         if draft.base_commit:
             _run_git(["checkout", draft.base_commit], cwd=workdir)
@@ -869,7 +1575,9 @@ class MinerSkeleton:
         branch = f"ormas/job/{task_id}"
         _run_git(["branch", "-f", branch, result.result_commit], cwd=workdir)
         if draft is not None and getattr(draft, "repo_credential", None) and draft.repo_url:
-            with _credential_git_env(draft.repo_credential) as env:
+            if (workdir / ".git").exists() or (workdir / "config").is_file():
+                _inspect_repo_config(workdir)
+            with _credential_git_env(draft.repo_credential, repo_url=draft.repo_url) as env:
                 _run_git(
                     ["push", draft.repo_url, f"{branch}:refs/heads/{branch}"],
                     cwd=workdir,
@@ -877,10 +1585,16 @@ class MinerSkeleton:
                 )
             return f"{_RESULT_REF_HEADS}{task_id}"
         if self.config.push_remote:
-            _run_git(
-                ["push", self.config.push_remote, f"{branch}:refs/heads/{branch}"],
-                cwd=workdir,
+            resolved_url = _resolve_push_destination(
+                workdir,
+                self.config.push_remote,
             )
+            with _credential_git_env(None, repo_url=resolved_url) as env:
+                _run_git(
+                    ["push", resolved_url, f"{branch}:refs/heads/{branch}"],
+                    cwd=workdir,
+                    env=env,
+                )
             return f"{_RESULT_REF_HEADS}{task_id}"
         return f"{_RESULT_REF_LOCAL}{task_id}"
 
@@ -888,6 +1602,15 @@ class MinerSkeleton:
         if not isinstance(capture, Mapping) or capture.get('scope_ok') is not True:
             raise GitError('public publication scope validation failed')
         store = self._public_recovery
+        is_gateway_artifact = getattr(draft, 'delivery_mode', None) == 'gateway_artifact'
+        if is_gateway_artifact:
+            visibility = (
+                (draft.work_packet.get('execution_requirements') or {}).get('repository_visibility')
+                if isinstance(draft.work_packet, Mapping)
+                else None
+            )
+            if visibility != 'public':
+                raise GitError('gateway_artifact delivery requires public visibility')
         with ExitStack() as stack:
             if store is not None:
                 pending = store.pending()
@@ -906,6 +1629,8 @@ class MinerSkeleton:
             else:
                 source = stack.enter_context(tempfile.TemporaryFile())
                 length, digest, tree_sha = _build_public_artifact(draft, workdir, result, source)
+            if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
+                raise GitError('public publication identity mismatch')
             self.client.heartbeat_task(
                 draft.task_id, self.config.runner_id, lease.lease_id, renew=True,
             )
@@ -923,6 +1648,16 @@ class MinerSkeleton:
                 published = self.client.publish_result(draft.task_id, self.config.runner_id,
                     lease.lease_id, source=source, length=length)
         commit = published.get('result_commit')
+        if is_gateway_artifact:
+            # Gateway mints result_commit from the uploaded artifact without pushing
+            # to GitHub; the SDK verifies format/digest identity and validators verify
+            # tree/parent integrity when replaying the held artifact.
+            ref = f'{_RESULT_REF_ARTIFACT}{digest}'
+            if (published.get('result_ref') != ref or published.get('artifact_sha256') != digest
+                    or published.get('tree_sha') != tree_sha or not isinstance(commit, str)
+                    or not re.fullmatch('[0-9a-f]{40}', commit)):
+                raise GitError('public publication identity mismatch')
+            return ref, replace(result, result_commit=commit)
         ref = f'refs/heads/ormas/job/{draft.task_id}'
         if (published.get('result_ref') != ref or published.get('artifact_sha256') != digest
                 or published.get('tree_sha') != tree_sha or not isinstance(commit, str)
@@ -998,6 +1733,8 @@ class MinerSkeleton:
                 or held.get('artifact_digest') != pending['artifact_sha256']
                 or self.cancelled.is_set()):
             raise GitError('graded artifact hold mismatch')
+        if capture.get('status') == 'verified':
+            capture['graded_artifact_digest'] = held['artifact_digest']
         return None, result
 
     def _resolve_graded_artifact_refusal(self, lease, draft, exc, start):
@@ -1959,9 +2696,16 @@ class MinerSkeleton:
                      SimpleNamespace(lease_id=pending['lease_id'], task_id=task_id))
             if lease.task_id != task_id:
                 raise ValueError("lease task identity mismatch")
+            delivery_mode = pending.get('delivery_mode')
+            if delivery_mode is not None and (
+                not isinstance(delivery_mode, str)
+                or delivery_mode not in {'github_branch', 'gateway_artifact'}
+            ):
+                raise ValueError("invalid delivery_mode")
             draft = SimpleNamespace(task_id=task_id, base_commit=pending['base_commit'],
                                     repo_url=pending['repo_url'],
-                                    work_packet=pending.get('work_packet'), repo_credential=None)
+                                    work_packet=pending.get('work_packet'), repo_credential=None,
+                                    delivery_mode=delivery_mode)
         except (AttributeError, KeyError, TypeError, ValueError):
             raise RecoveryRequired('public recovery identity mismatch') from None
         start = time.monotonic()
@@ -1993,7 +2737,7 @@ class MinerSkeleton:
                 )
             except ValueError:
                 raise RecoveryRequired('public recovery checkout is missing or unsafe') from None
-            if not graded and (workdir.is_symlink() or not workdir.is_dir()):
+            if not graded and delivery_mode != 'gateway_artifact' and (workdir.is_symlink() or not workdir.is_dir()):
                 raise RecoveryRequired('public recovery checkout is missing or unsafe')
             try:
                 publish = self._publish_graded if graded else self._publish_public
@@ -2016,11 +2760,15 @@ class MinerSkeleton:
             pending = self._public_recovery.pending()
         kwargs = self._public_recovery.completion_for_wire(pending)
         terminal_wire = kwargs['terminal']
+        capture = _without_legacy_error(kwargs['capture'])
+        if (_graded_packet(draft) is not None
+                and terminal_wire.get('verification_state') == 'verified'):
+            capture['graded_artifact_digest'] = pending['artifact_sha256']
         try:
             response = self._complete_with_retry(
                 draft.task_id, lease, start, receipt=TaskReceipt.from_wire(kwargs['receipt']),
                 terminal=TaskTerminal.from_wire(terminal_wire),
-                capture=_without_legacy_error(kwargs['capture']),
+                capture=capture,
                 last_run=last_run,
             )
         except OrmasGatewayError as exc:
@@ -2125,7 +2873,8 @@ class MinerSkeleton:
         }
         try:
             graded = _graded_packet(draft) is not None
-            packet = None if graded else _public_packet(draft)
+            validated_catalog_packet = _public_packet(draft)
+            packet = None if graded else validated_catalog_packet
             if packet is not None:
                 base_exit = _run_verify_command(
                     draft.verify_command, cwd=workdir, trusted_public_python=True,
@@ -2172,10 +2921,12 @@ class MinerSkeleton:
                 ),
             )
 
+            verify_launch_errors: list[OSError] = []
             verify_exit_code = _run_verify_command(
                 draft.verify_command,
                 cwd=workdir,
-                trusted_public_python=packet is not None,
+                trusted_public_python=validated_catalog_packet is not None,
+                on_launch_error=verify_launch_errors.append,
             )
             wall_s = time.monotonic() - start
 
@@ -2197,7 +2948,9 @@ class MinerSkeleton:
                 capture["attempts"] = [{"verify_exit_code": verify_exit_code}]
             if material_sha is not None:
                 capture["material_diff_sha256"] = material_sha
-            if result.failure_class is not None:
+            if verify_launch_errors:
+                capture["failure_class"] = "setup_failure"
+            elif result.failure_class is not None:
                 capture["failure_class"] = result.failure_class
 
             if graded:
@@ -2212,6 +2965,8 @@ class MinerSkeleton:
                 result_ref, result = self._publish_public(
                     lease, draft, workdir, result, capture=capture,
                 )
+            elif getattr(draft, 'delivery_mode', None) == 'gateway_artifact':
+                raise GitError('gateway_artifact delivery requires public execution packet')
             else:
                 result_ref = self._publish(draft.task_id, workdir, result, draft=draft)
             receipt, terminal = self._freeze_public_completion(

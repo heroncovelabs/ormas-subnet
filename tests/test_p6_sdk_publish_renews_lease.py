@@ -17,11 +17,14 @@ def test_publication_renews_and_retries_once(monkeypatch, tmp_path):
     published = {"result_ref": f"refs/heads/ormas/job/{draft.task_id}", "result_commit": "d" * 40,
                  "artifact_sha256": hashlib.sha256(artifact).hexdigest(), "tree_sha": "f" * 40}
     def build(_draft, _workdir, _result, target):
-        target.write(artifact); target.seek(0)
+        target.write(artifact)
+        target.seek(0)
         return len(artifact), published["artifact_sha256"], published["tree_sha"]
     def git(argv, *, cwd):
-        if argv[0] == "fetch": return b""
-        if argv[0] == "rev-parse": return published["tree_sha"].encode()
+        if argv[0] == "fetch":
+            return b""
+        if argv[0] == "rev-parse":
+            return published["tree_sha"].encode()
         return f"{published['result_commit']} {draft.base_commit}".encode()
     monkeypatch.setattr(sdk, "_build_public_artifact", build)
     monkeypatch.setattr(sdk, "_public_git", git)
@@ -29,14 +32,16 @@ def test_publication_renews_and_retries_once(monkeypatch, tmp_path):
         def heartbeat_task(self, task_id, runner_id, lease_token, *, renew):
             assert (task_id, runner_id, lease_token, renew) == (draft.task_id, draft.runner_id, lease.lease_id, True)
             self.events.append("heartbeat(renew=True)")
-            if self.renewal_error: raise self.renewal_error
+            if self.renewal_error:
+                raise self.renewal_error
             return {"ok": True}
         def publish_result(self, task_id, runner_id, lease_token, *, source, length):
             source.seek(0)
             assert len(source.read()) == length
             self.events.append("publish_result")
             value = self.publication_results.pop(0)
-            if isinstance(value, Exception): raise value
+            if isinstance(value, Exception):
+                raise value
             return value
     def error(kind, status=409):
         return OrmasGatewayError(status_code=status, error_type=kind, message=kind)
@@ -55,9 +60,12 @@ def test_publication_renews_and_retries_once(monkeypatch, tmp_path):
         client.renewal_error = renewal_error
         runner = sdk.MinerSkeleton(client, _config(tmp_path), lambda *_: _successful_result())
         caught = None
-        try: outcome = runner._publish_public(lease, draft, tmp_path, _successful_result(),
-                                                capture={"scope_ok": True})
-        except Exception as exc: caught = exc
+        try:
+            outcome = runner._publish_public(
+                lease, draft, tmp_path, _successful_result(), capture={"scope_ok": True}
+            )
+        except Exception as exc:
+            caught = exc
         assert client.events == calls, "publish must renew the lease first"
         assert caught is expected_error
         if expected_error is None:

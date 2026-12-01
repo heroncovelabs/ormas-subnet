@@ -220,6 +220,10 @@ class TaskDraft(_RunnerWireDTO):
     # first revision, that original job is its parent.
     graded_parent_job_id: str | None = None
     graded_round_kind: str | None = None
+    # Delivery mode for Standard public tasks ("github_branch" or "gateway_artifact").
+    # Omitted on the wire when None so legacy and default GitHub-branch drafts keep
+    # their exact byte shape.
+    delivery_mode: str | None = None
 
     def __post_init__(self) -> None:
         require_task_id(self.task_id)
@@ -230,6 +234,11 @@ class TaskDraft(_RunnerWireDTO):
         )
         if not valid_lineage:
             raise ValueError("invalid graded revision lineage")
+        if self.delivery_mode is not None and self.delivery_mode not in (
+            "github_branch",
+            "gateway_artifact",
+        ):
+            raise ValueError("invalid delivery_mode")
         object.__setattr__(self, "allowed_paths", tuple(self.allowed_paths))
         object.__setattr__(self, "work_packet", MappingProxyType(dict(self.work_packet)))
         object.__setattr__(self, "repair_findings", tuple(self.repair_findings))
@@ -272,6 +281,8 @@ class TaskDraft(_RunnerWireDTO):
             payload.pop("graded_parent_job_id", None)
         if self.graded_round_kind is None:
             payload.pop("graded_round_kind", None)
+        if self.delivery_mode is None:
+            payload.pop("delivery_mode", None)
         return payload
 
     @classmethod
@@ -285,6 +296,7 @@ class TaskDraft(_RunnerWireDTO):
         data.setdefault("acceptance_contract", None)
         data.setdefault("graded_parent_job_id", None)
         data.setdefault("graded_round_kind", None)
+        data.setdefault("delivery_mode", None)
         return super().from_wire(data)
 
 
@@ -313,9 +325,15 @@ class TaskLease(_RunnerWireDTO):
     # so older decoders keep working. Renewal and re-serving never extend it.
     wall_s: float | None = None
     solve_deadline_at: str | None = None
+    # Gateway authority bound to this authenticated claim; opt-in only.
+    service_level: str | None = None
 
     def __post_init__(self) -> None:
         require_task_id(self.task_id)
+        if self.service_level is not None and (
+                not isinstance(self.service_level, str)
+                or self.service_level not in {"standard", "protected"}):
+            raise ValueError("invalid lease service_level")
         if self.wall_s is None and self.solve_deadline_at is None:
             return
         if _positive_wall_s(self.wall_s) is None or not _utc_deadline(self.solve_deadline_at):
@@ -323,6 +341,8 @@ class TaskLease(_RunnerWireDTO):
 
     def to_wire(self) -> dict[str, Any]:
         payload = super().to_wire()
+        if self.service_level is None:
+            payload.pop("service_level", None)
         if self.claim_request_id is None:
             payload.pop("claim_request_id", None)
         if self.wall_s is None:
@@ -336,6 +356,7 @@ class TaskLease(_RunnerWireDTO):
             raise ValueError("payload must be a mapping")
         data = dict(payload)
         data.setdefault("claim_request_id", None)
+        data.setdefault("service_level", None)
         data.setdefault("bid_id", None)
         data.setdefault("offer_kind", "firm")
         data.setdefault("estimate_usd", None)

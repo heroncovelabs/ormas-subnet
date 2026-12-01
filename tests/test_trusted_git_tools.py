@@ -18,6 +18,7 @@ from ormas_subnet import _trusted_tools as tools
 from ormas_subnet import outcomes_support as support
 from ormas_subnet import skeleton as sk
 from ormas_subnet import verifier_runtime as runtime
+from ormas_subnet.reference_solver import _changed_paths, make_shell_solver
 
 # Combined release 2026-10-18 serves the surgical 2026-10-14.4 embedded verifier, which predates
 # the ea3806ce7 trusted-executable hardening these tests exercise. They re-arm on their own once
@@ -26,7 +27,6 @@ from ormas_subnet import verifier_runtime as runtime
 _needs_hardened_runtime = pytest.mark.skipif(
     not hasattr(runtime, "_trusted_executable"),
     reason="embedded verifier hardening deferred (served compiler 2026-10-14.4)")
-from ormas_subnet.reference_solver import _changed_paths, make_shell_solver
 
 
 _KEY = "-----BEGIN OPENSSH PRIVATE KEY-----\nZmFrZQ==\n-----END OPENSSH PRIVATE KEY-----\n"
@@ -211,9 +211,10 @@ def test_credential_command_uses_absolute_vetted_ssh_not_inherited_path(
         assert Path(words[0]) != fake
         assert words[words.index("-F") + 1] == os.devnull
         assert "IdentityAgent=none" in words
+        assert "StrictHostKeyChecking=yes" in words
         assert "GlobalKnownHostsFile=" + os.devnull in words
         assert key.exists()
-        assert hosts.exists() and hosts.read_bytes() == b""
+        assert hosts.exists() and b"github.com ssh-ed25519 " in hosts.read_bytes()
         assert stat.S_IMODE(hosts.stat().st_mode) == 0o600
     assert not key.exists()
     assert not hosts.exists()
@@ -234,6 +235,7 @@ def test_private_repository_git_uses_absolute_vetted_git_and_ssh(
         return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
 
     monkeypatch.setattr(support.subprocess, "run", run)
+    monkeypatch.setattr(support, "_run_git_with_group_cleanup", run)
     support.repository_git(
         ["clone", "--no-checkout", _REPOSITORY, str(tmp_path / "checkout")],
         cwd=tmp_path,
@@ -471,3 +473,138 @@ def test_verifier_catalog_history_loads_after_compiler_revocation() -> None:
         "sha256:aebcdc4a64d54b94c27a1eae933144290abe82f0062626f0187ad33d7a8195e7"
     )
     assert support.load_support_catalog(support.digest(broken)) == broken
+
+
+def test_trusted_public_verifier_preserves_service_immutable_docker_wrapper_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Root-owned docker-bin wrappers ahead of /usr/bin stay reachable."""
+    docker_bin = tmp_path / "opt" / "sn76-task-validator" / "docker-bin"
+    _executable(docker_bin / "docker", "exit 0\n")
+    writable_bin = tmp_path / "writable" / "docker-bin"
+    _executable(writable_bin / "docker", "exit 0\n")
+    shadow_bin = tmp_path / "opt" / "shadow-bin"
+    _executable(shadow_bin / "docker", "exit 0\n")
+    _executable(shadow_bin / "git", "exit 0\n")
+    dotdot_entry = str(tmp_path / "opt" / "sn76-task-validator" / "sub" / ".." / "docker-bin")
+
+    immutable_ancestors = {
+        *(docker_bin.resolve().parents),
+        *(shadow_bin.resolve().parents),
+        docker_bin.resolve(),
+        shadow_bin.resolve(),
+        (docker_bin / "docker").resolve(),
+        (shadow_bin / "docker").resolve(),
+    }
+
+    def fake_can_replace(path: Path) -> bool:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return True
+        return resolved not in immutable_ancestors
+
+    monkeypatch.setattr(tools, "_service_can_replace", fake_can_replace)
+    monkeypatch.setattr(sk, "trusted_executable", lambda name: Path("/usr/bin/python3"))
+
+    # Writable prefix, relative entry, .. traversal, and shadow-bin (contains git) are skipped;
+    # root-owned docker-bin is preserved ahead of trusted_python.parent.
+    monkeypatch.setenv(
+        "PATH",
+        os.pathsep.join([
+            str(writable_bin),
+            "relative/bin",
+            dotdot_entry,
+            str(shadow_bin),
+            str(docker_bin),
+            "/usr/bin",
+        ]),
+    )
+    observed: dict[str, object] = {}
+
+    def fake_run(argv, **kwargs):
+        observed["argv"] = list(argv)
+        observed["env"] = dict(kwargs["env"])
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(sk.subprocess, "run", fake_run)
+    rc = sk._run_verify_command("python3 -V", cwd=tmp_path, trusted_public_python=True)
+
+    assert rc == 0
+    assert observed["argv"] == ["/usr/bin/python3", "-V"]
+    assert observed["env"]["PATH"] == f"{docker_bin.resolve()}{os.pathsep}/usr/bin"
+
+
+def test_trusted_public_verifier_drops_writable_docker_dir_and_deduplicates_system_bin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writable_bin = tmp_path / "job" / "docker-bin"
+    _executable(writable_bin / "docker", "exit 0\n")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(writable_bin), "/usr/bin"]))
+    monkeypatch.setattr(sk, "trusted_executable", lambda name: Path("/usr/bin/python3"))
+
+    observed: dict[str, object] = {}
+
+    def fake_run(argv, **kwargs):
+        observed["env"] = dict(kwargs["env"])
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(sk.subprocess, "run", fake_run)
+    rc = sk._run_verify_command("python3 -V", cwd=tmp_path, trusted_public_python=True)
+
+    assert rc == 0
+    assert observed["env"]["PATH"] == "/usr/bin"
+
+    # Exercise the deduplication branch directly (Phala CVM case: docker lives in /usr/bin).
+    monkeypatch.setattr(sk, "trusted_path_directory_for", lambda *args, **kwargs: Path("/usr/bin"))
+    observed.clear()
+    rc2 = sk._run_verify_command("python3 -V", cwd=tmp_path, trusted_public_python=True)
+
+    assert rc2 == 0
+    assert observed["env"]["PATH"] == "/usr/bin"
+
+
+def test_trusted_path_directory_for_rejects_service_owned_0555_directory(
+    tmp_path: Path,
+) -> None:
+    """A service-owned 0555 directory/file can still be chmodded by the service."""
+    docker_bin = tmp_path / "owned-ro" / "docker-bin"
+    docker_exe = docker_bin / "docker"
+    _executable(docker_exe, "exit 0\n")
+    docker_exe.chmod(0o555)
+    docker_bin.chmod(0o555)
+    try:
+        assert tools._service_can_replace(docker_exe) is True
+        assert tools._service_can_replace(docker_bin) is True
+        assert tools.trusted_path_directory_for("docker", search_path=str(docker_bin)) is None
+    finally:
+        docker_bin.chmod(0o755)
+        docker_exe.chmod(0o755)
+
+
+def test_trusted_path_directory_for_rejects_symlink_via_replaceable_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_dir = tmp_path / "immutable" / "docker-bin"
+    _executable(real_dir / "docker", "exit 0\n")
+    writable_parent = tmp_path / "writable"
+    writable_parent.mkdir()
+    link_dir = writable_parent / "docker-bin"
+    link_dir.symlink_to(real_dir)
+
+    immutable_ancestors = {
+        *(real_dir.resolve().parents),
+        real_dir.resolve(),
+        (real_dir / "docker").resolve(),
+    }
+
+    def fake_can_replace(path: Path) -> bool:
+        # writable_parent is replaceable even though link_dir resolves to immutable real_dir.
+        if path == writable_parent or path.resolve() == writable_parent.resolve():
+            return True
+        return path.resolve() not in immutable_ancestors
+
+    monkeypatch.setattr(tools, "_service_can_replace", fake_can_replace)
+    assert tools.trusted_path_directory_for("docker", search_path=str(link_dir)) is None
+    assert tools.trusted_path_directory_for("docker", search_path=str(real_dir)) == real_dir.resolve()
+

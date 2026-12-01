@@ -11,8 +11,7 @@ from ormas_subnet import outcomes_support as support
 from ormas_subnet import validator as module
 
 
-@pytest.fixture
-def assignment(tmp_path):
+def build_public_assignment(tmp_path):
     package = {'name': 'acceptance-fixture', 'version': '1.0.0', 'private': True}
     (tmp_path / 'package.json').write_text(json.dumps(package))
     (tmp_path / 'package-lock.json').write_text(json.dumps({
@@ -54,6 +53,11 @@ def assignment(tmp_path):
         execution_contract=contract)
     return {'assignment_id': 'asgn_public', **fields,
             'evidence_digest_sha256': module.evidence_digest_hex(fields)}
+
+
+@pytest.fixture
+def assignment(tmp_path):
+    return build_public_assignment(tmp_path)
 
 
 def daemon(tmp_path):

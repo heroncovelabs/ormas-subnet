@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ormas_subnet import outcomes_support as support
 from ormas_subnet import skeleton as sk
 from ormas_subnet.protocol import TaskDraft
 from ormas_subnet.validator import (
@@ -129,6 +130,7 @@ def test_private_v2_clone_uses_only_read_key_and_removes_it_before_work(
         return subprocess.CompletedProcess(args, 0, stdout=b"", stderr=b"")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(support, "_run_git_with_group_cleanup", fake_run)
     workdir = _miner(tmp_path)._clone_and_checkout(_draft("private", _credential()))
     assert workdir == tmp_path / "work" / "job_private"
     assert len(remote_calls) == 1
@@ -178,6 +180,7 @@ def test_private_v2_postpublication_fetch_uses_read_key_and_checks_topology(
                     "tree_sha": TREE}
 
     monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(support, "_run_git_with_group_cleanup", fake_run)
     monkeypatch.setattr(sk, "_build_public_artifact", artifact)
     ref, result = _miner(tmp_path, Client())._publish_public(
         SimpleNamespace(lease_id="lease"), _draft("private", _credential()),
@@ -195,6 +198,9 @@ def test_public_v2_still_refuses_a_deploy_key_before_git(
 ) -> None:
     monkeypatch.setattr(sk, "_public_packet", lambda draft: draft.work_packet)
     monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs: pytest.fail("git invoked"))
+    monkeypatch.setattr(
+        support, "_run_git_with_group_cleanup", lambda *_args, **_kwargs: pytest.fail("git invoked"),
+    )
     with pytest.raises(sk.GitError):
         _miner(tmp_path)._clone_and_checkout(_draft("public", _credential()))
 
@@ -209,6 +215,9 @@ def test_private_v2_refuses_unscoped_or_other_repository_key_before_git(
 ) -> None:
     monkeypatch.setattr(sk, "_public_packet", lambda draft: draft.work_packet)
     monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs: pytest.fail("git invoked"))
+    monkeypatch.setattr(
+        support, "_run_git_with_group_cleanup", lambda *_args, **_kwargs: pytest.fail("git invoked"),
+    )
     with pytest.raises(sk.GitError):
         _miner(tmp_path)._clone_and_checkout(_draft("private", credential))
 
@@ -273,6 +282,7 @@ def test_private_checker_clone_uses_scoped_read_key_without_ambient_git(
         return subprocess.CompletedProcess(args, 0, stdout=b"", stderr=b"")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(support, "_run_git_with_group_cleanup", fake_run)
     daemon = object.__new__(ValidatorDaemon)
     daemon.config = ValidatorConfig(workdir_root=tmp_path / "checker")
     assignment = {

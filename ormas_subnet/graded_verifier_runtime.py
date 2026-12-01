@@ -344,9 +344,10 @@ deadline.unref();
 request.end(Buffer.from(cfg.body, "base64"));
 '''
 
+# --- graded plain-command mode: begin cleanup-guard ---
 _CLEANUP_GUARD = r'''
 import json,os,shutil,subprocess,sys,time
-parent,seconds,scratch,containers,volumes=json.loads(sys.argv[1])
+parent,seconds,scratch,containers,volumes,*external=json.loads(sys.argv[1])
 deadline=time.monotonic()+seconds
 while time.monotonic()<deadline:
     try: os.kill(parent,0)
@@ -355,12 +356,31 @@ while time.monotonic()<deadline:
 for argv in (['docker','rm','-f',*containers],['docker','volume','rm',*volumes]):
     try: subprocess.run(argv,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15)
     except (OSError,subprocess.TimeoutExpired): pass
-if os.path.isdir(scratch):
-    for root,dirs,files in os.walk(scratch,topdown=True,followlinks=False):
-        try: os.chmod(root,0o700)
-        except OSError: pass
-    shutil.rmtree(scratch,ignore_errors=True)
+for cleanup_root in (*external,scratch):
+    if cleanup_root and os.path.isdir(cleanup_root):
+        for root,dirs,files in os.walk(cleanup_root,topdown=True,followlinks=False):
+            try: os.chmod(root,0o700)
+            except OSError: pass
+        shutil.rmtree(cleanup_root,ignore_errors=True)
 '''
+# served: _CLEANUP_GUARD = r'''
+# served: import json,os,shutil,subprocess,sys,time
+# served: parent,seconds,scratch,containers,volumes=json.loads(sys.argv[1])
+# served: deadline=time.monotonic()+seconds
+# served: while time.monotonic()<deadline:
+# served:     try: os.kill(parent,0)
+# served:     except ProcessLookupError: break
+# served:     time.sleep(.2)
+# served: for argv in (['docker','rm','-f',*containers],['docker','volume','rm',*volumes]):
+# served:     try: subprocess.run(argv,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15)
+# served:     except (OSError,subprocess.TimeoutExpired): pass
+# served: if os.path.isdir(scratch):
+# served:     for root,dirs,files in os.walk(scratch,topdown=True,followlinks=False):
+# served:         try: os.chmod(root,0o700)
+# served:         except OSError: pass
+# served:     shutil.rmtree(scratch,ignore_errors=True)
+# served: '''
+# --- graded plain-command mode: end cleanup-guard ---
 
 # A candidate call whose process spawn failed (a program the image does not
 # provide, or an OS refusal) shows pytest's failing frame inside the standard
@@ -817,6 +837,37 @@ class _DownloadSession:
         if connection is not None:
             return connection
         timeout = min(_DOWNLOAD_TIMEOUT_S, _remaining(deadline))
+        # --- graded plain-command mode: begin nitro-gate ---
+        # Nitro: only the measured gate (N7a's numeric http://host:port) reaches a package host. The
+        # stdlib tunnel sends CONNECT host:443 and verifies TLS for host end to end; no package DNS,
+        # address check or direct dial here, and no direct fallback after any refusal or failure.
+        gate = os.environ.get('ORMAS_NITRO_GATE_URL')
+        if gate is not None:
+            try:
+                parsed = urlsplit(gate)
+                gate_host, gate_port = parsed.hostname, parsed.port
+                valid = (not any(char.isspace() for char in gate) and parsed.scheme == 'http'
+                         and not (parsed.path or parsed.query or parsed.fragment)
+                         and parsed.username is None and parsed.password is None
+                         and isinstance(gate_host, str) and '%' not in gate_host and gate_port is not None)
+                if valid:
+                    ipaddress.ip_address(gate_host)
+            except ValueError:
+                valid = False
+            if not valid:
+                raise RuntimeRefusal('dependency_download_gate_refused')
+            connection = http.client.HTTPSConnection(gate_host, gate_port, timeout=timeout,
+                                                     context=ssl.create_default_context())
+            try:
+                connection.set_tunnel(host, 443)
+                connection.connect()
+                connection.sock = _DeadlineSocket(connection.sock)
+            except BaseException:
+                connection.close()
+                raise
+            self.connections[host] = connection
+            return connection
+        # --- graded plain-command mode: end nitro-gate ---
         addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
         ips = [row[4][0] for row in addresses]
         if not ips or any(not ipaddress.ip_address(ip).is_global for ip in ips):
@@ -1613,13 +1664,32 @@ def run_verifier(cfg, *, cwd=None):
     candidate = scratch / "candidate"
     candidate.mkdir()
     old_handlers = {}
+    # --- graded plain-command mode: begin short-socket-root ---
     bridge = None
+    bridge_socket_root = None
+    bridge_path = scratch / 'bridge' / 'socket'
+    if len(os.fsencode(bridge_path)) >= 108:
+        # A sibling stays in the scratch mount visible to the Docker daemon.
+        bridge_socket_root = Path(tempfile.mkdtemp(prefix='b-', dir=temporary_root))
+        bridge_path = bridge_socket_root / 'socket'
+        if len(os.fsencode(bridge_path)) >= 108:
+            shutil.rmtree(bridge_socket_root)
+            bridge_socket_root = None
+            shutil.rmtree(scratch)
+            raise RuntimeRefusal('runtime_unavailable')
+    # served: bridge = None
+    # --- graded plain-command mode: end short-socket-root ---
     service = None
     # This small, credential-free cleanup process survives a SIGKILL of the
     # verifier. It has only this invocation's exact container/volume/temp names.
     guard = subprocess.Popen([sys.executable, '-I', '-S', '-c', _CLEANUP_GUARD,
+                              # --- graded plain-command mode: begin cleanup-guard-launch ---
                               json.dumps([os.getpid(), cfg['limits']['timeout_s'] + 40, str(scratch),
-                                          [installer, verifier, candidate_container], [volume, driver_volume]])],
+                                          [installer, verifier, candidate_container], [volume, driver_volume],
+                                          str(bridge_socket_root) if bridge_socket_root is not None else None])],
+                              # served: json.dumps([os.getpid(), cfg['limits']['timeout_s'] + 40, str(scratch),
+                              # served:             [installer, verifier, candidate_container], [volume, driver_volume]])],
+                              # --- graded plain-command mode: end cleanup-guard-launch ---
                              cwd='/', env=host_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
 
@@ -1702,8 +1772,11 @@ def run_verifier(cfg, *, cwd=None):
             return _bounded(['docker', 'exec', '--user', f'{uid}:{gid}', candidate_container, *UMASK_ARGV,
                              '/usr/bin/timeout', '--signal=KILL', str(max(1, int(call_deadline - time.monotonic())))] + argv,
                             cwd=scratch, deadline=call_deadline, cap=call_cap, env=host_env)
-        bridge = CandidateBridge(bridge_root / 'socket', observe, deadline=deadline, cap=cap)
         # --- graded plain-command mode: begin bridge-driver ---
+        if bridge_socket_root is not None:
+            bridge_root = bridge_socket_root
+        bridge = CandidateBridge(bridge_path, observe, deadline=deadline, cap=cap)
+        # served: bridge = CandidateBridge(bridge_root / 'socket', observe, deadline=deadline, cap=cap)
         bridge.max_timeout_s = cfg['limits']['timeout_s'] if 'candidate_argv' in cfg else 60
         (helpers / 'ormas_candidate.py').write_text(CANDIDATE_PYTEST_DRIVER)
         report_container = verifier
@@ -1852,17 +1925,36 @@ def run_verifier(cfg, *, cwd=None):
                 subprocess.run(argv, env=host_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
             except (OSError, subprocess.TimeoutExpired):
                 pass
-        if bridge is not None:
-            bridge.close()
-        if service is not None:
-            service.close()
-        for root, dirs, files in os.walk(scratch, topdown=True, followlinks=False):
-            os.chmod(root, 0o700)
-        shutil.rmtree(scratch)
-        for sig, handler in old_handlers.items():
-            signal.signal(sig, handler)
-        guard.terminate()
-        guard.wait(timeout=5)
+        # --- graded plain-command mode: begin short-socket-cleanup ---
+        try:
+            if bridge is not None:
+                bridge.close()
+            if service is not None:
+                service.close()
+        finally:
+            try:
+                if bridge_socket_root is not None:
+                    shutil.rmtree(bridge_socket_root)
+            finally:
+                for root, dirs, files in os.walk(scratch, topdown=True, followlinks=False):
+                    os.chmod(root, 0o700)
+                shutil.rmtree(scratch)
+                for sig, handler in old_handlers.items():
+                    signal.signal(sig, handler)
+                guard.terminate()
+                guard.wait(timeout=5)
+        # served: if bridge is not None:
+        # served:     bridge.close()
+        # served: if service is not None:
+        # served:     service.close()
+        # served: for root, dirs, files in os.walk(scratch, topdown=True, followlinks=False):
+        # served:     os.chmod(root, 0o700)
+        # served: shutil.rmtree(scratch)
+        # served: for sig, handler in old_handlers.items():
+        # served:     signal.signal(sig, handler)
+        # served: guard.terminate()
+        # served: guard.wait(timeout=5)
+        # --- graded plain-command mode: end short-socket-cleanup ---
 
 
 if __name__ == "__main__":

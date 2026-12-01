@@ -24,7 +24,10 @@ SPLIT_ALLOWED_ENVS = (
 # Shell-only relay inputs (empty = CONNECT mode). Duplicates of
 # tensorbox_spec/privacy/inference_relay.RelayPolicy, checked by parity tests.
 RELAY_POLICY_SCHEMA = "ormas.protected-inference-relay-policy.v1"
+RELAY_ROUTES_POLICY_SCHEMA = "ormas.protected-inference-relay-policy.v2"
 _RELAY_DIGEST_DOMAIN = b"ormas.protected-inference-relay-policy.v1\x00"
+_RELAY_ROUTES_DIGEST_DOMAIN = b"ormas.protected-inference-relay-policy.v2\x00"
+_MULTI_ROUTE_PROVIDERS = frozenset({"saygm-frontier", "engy"})
 RELAY_PRESETS = {
     "saygm-frontier": "saygm-frontier", "engy-frontier": "engy", "engy-zdr": "engy-zdr",
 }
@@ -130,9 +133,48 @@ def relay_policy(provider: str, models, salt: str | None = None) -> tuple[str, s
     return canonical, hashlib.sha256(_RELAY_DIGEST_DOMAIN + canonical.encode("utf-8")).hexdigest()
 
 
+def relay_routes_policy(routes, salt: str | None = None) -> tuple[str, str]:
+    """Canonical two-route frontier policy; providers, not launch models, are allowlisted."""
+    if not isinstance(routes, list) or len(routes) != 2:
+        raise ValueError("relay: invalid relay routes")
+    normalized = []
+    for route in routes:
+        if not isinstance(route, dict) or set(route) != {"provider", "models"}:
+            raise ValueError("relay: invalid relay route")
+        provider, models = route["provider"], route["models"]
+        if (not isinstance(provider, str) or provider not in _MULTI_ROUTE_PROVIDERS
+                or not isinstance(models, list) or not models):
+            raise ValueError("relay: invalid relay route")
+        if any(not isinstance(model, str) or not _FRONTIER_MODEL.fullmatch(model) for model in models):
+            raise ValueError("relay: model ids must be distinct plain ids")
+        if len(set(models)) != len(models):
+            raise ValueError("relay: model ids must be distinct plain ids")
+        if provider == "engy" and any(model not in _ENGY_MODELS for model in models):
+            raise ValueError("relay: model ids must be approved Engy canonical ids")
+        normalized.append({"provider": provider, "models": sorted(models)})
+    if {route["provider"] for route in normalized} != _MULTI_ROUTE_PROVIDERS:
+        raise ValueError("relay: routes must contain exactly saygm-frontier and engy")
+    models = [model for route in normalized for model in route["models"]]
+    if len(set(models)) != len(models):
+        raise ValueError("relay: a model id cannot appear in two routes")
+    salt = secrets.token_hex(32) if salt is None else salt
+    if not isinstance(salt, str) or not _HEX64.fullmatch(salt):
+        raise ValueError("relay: invalid binding salt")
+    canonical = json.dumps({
+        "schema": RELAY_ROUTES_POLICY_SCHEMA, "privacy_class": "frontier_gateway",
+        "routes": sorted(normalized, key=lambda route: route["provider"]), "binding_salt": salt,
+    }, sort_keys=True, separators=(",", ":"))
+    return canonical, hashlib.sha256(
+        _RELAY_ROUTES_DIGEST_DOMAIN + canonical.encode("utf-8")).hexdigest()
+
+
 def read_relay_policy(text: str) -> tuple[str, str]:
-    """Re-canonicalize a saved policy so its digest (and slot approval) stays stable."""
+    """Re-canonicalize either saved policy shape without moving its approved digest."""
     data = json_object(text)
+    if set(data) == {"schema", "privacy_class", "routes", "binding_salt"}:
+        if data["schema"] != RELAY_ROUTES_POLICY_SCHEMA or data["privacy_class"] != "frontier_gateway":
+            raise ValueError("relay: invalid relay policy file")
+        return relay_routes_policy(data["routes"], data["binding_salt"])
     if set(data) != {"schema", "provider", "privacy_class", "models", "binding_salt"} or (
             data["schema"] != RELAY_POLICY_SCHEMA or data["provider"] not in RELAY_KINDS
             or data["privacy_class"] != RELAY_KINDS[data["provider"]][0]

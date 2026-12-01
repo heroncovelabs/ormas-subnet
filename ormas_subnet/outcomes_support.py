@@ -6,6 +6,7 @@ No queue, model routing, available-capacity or settlement authority lives here.
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -23,7 +25,7 @@ import time
 from datetime import datetime, timezone
 from importlib import resources
 from collections.abc import Mapping
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -74,6 +76,10 @@ _ACTIVE_VERIFIER_COMPILERS = frozenset({
     # checker image and un-rolled workers resolve only it; the ea3806ce7/86cbeb9ad verifier
     # hardening is deferred to the checker-image cut (release notes).
     '214eadfb183270c187f0dba07ad16123ea402a90dcd2e13d883b906d2060db1c',
+    # DRAFT N8e/card 82: Nitro-gated downloads and short Graded bridge socket paths;
+    # 5bc3da… above stays active for frozen 7fed8e1162fc packets. The never-served
+    # 917d8eea… draft is superseded by this combined compiler.
+    '52f474b5db845e5820a9dc41c4df64603ad0af2f1ff09e493fd42eac2f66e05e',
 })
 
 
@@ -263,11 +269,25 @@ def _service(value):
         raise ValueError(str(exc)) from None
 
 
+def graded_compiler_servable(catalog_digest=None):
+    """Whether this release can serve the catalog's active Graded compiler."""
+    catalog = (load_support_catalog(catalog_digest) if catalog_digest is not None
+               else load_support_catalog(graded=True))
+    if catalog.get('acceptance_level') != 'graded':
+        return True
+    source = Path(__file__).with_name('graded_verifier_runtime.py').read_text()
+    return hashlib.sha256(source.encode()).hexdigest() == _active_compiler(catalog)
+
+
 def effective_command(config, *, catalog_digest=None):
     graded = 'candidate_argv' in config
     source = Path(__file__).with_name('graded_verifier_runtime.py').read_text() if graded else _runtime_source()
-    compiler = _active_compiler(load_support_catalog(catalog_digest, graded=True) if graded else load_support_catalog(catalog_digest))
-    if hashlib.sha256(source.encode()).hexdigest() != compiler:
+    catalog = load_support_catalog(catalog_digest, graded=True) if graded else load_support_catalog(catalog_digest)
+    compiler = _active_compiler(catalog)
+    servable = (graded_compiler_servable(catalog_digest)
+                if graded and catalog.get('acceptance_level') == 'graded'
+                else hashlib.sha256(source.encode()).hexdigest() == compiler)
+    if not servable:
         raise ValueError('compiler_catalog_stale')
     encoded = base64.b64encode(json.dumps(config, sort_keys=True, separators=(',', ':')).encode()).decode()
     return shlex.join(['python3', '-I', '-S', '-c', source, encoded])
@@ -293,7 +313,7 @@ def execution_requirements(environment, config, *, languages, command_digest):
             **({'graded_custody': environment['graded_custody']} if 'graded_custody' in environment else {})}
 
 
-def prepare_environment(selection, *, cwd, command, timeout_s, toolchain=None, graded=False):
+def prepare_environment(selection, *, cwd, command, timeout_s, toolchain=None, graded=False, deadline=None):
     """Freeze a catalog profile and exact lock bytes; no installation or inference."""
     required = {'profile_id', 'lock_paths', 'languages'}
     if not isinstance(selection, dict) or not required <= selection.keys() or selection.keys() - required - {'acceptance_paths', 'service', 'repository_access', 'graded_custody'}:
@@ -389,7 +409,21 @@ def prepare_environment(selection, *, cwd, command, timeout_s, toolchain=None, g
     pointers = features.get('submodules') == 'uninitialized-pointers-v1'
     if pointers or features.get('symlinks') is False:
         links = {}
-        for entry in public_git(['ls-tree', '-rz', '--full-tree', 'HEAD'], cwd=root).split(b'\0'):
+        git_timeout = 120.0
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise ValueError('verification_timeout')
+            git_timeout = min(120.0, remaining)
+        try:
+            ls_out = (
+                public_git(['ls-tree', '-rz', '--full-tree', 'HEAD'], cwd=root, timeout_s=git_timeout)
+                if deadline is not None
+                else public_git(['ls-tree', '-rz', '--full-tree', 'HEAD'], cwd=root)
+            )
+        except subprocess.TimeoutExpired:
+            raise ValueError('verification_timeout') from None
+        for entry in ls_out.split(b'\0'):
             if entry:
                 metadata, path = entry.split(b'\t', 1)
                 mode, kind, oid = metadata.decode('ascii').split()
@@ -405,7 +439,11 @@ def prepare_environment(selection, *, cwd, command, timeout_s, toolchain=None, g
             config = build_config(environment, command=command, timeout_s=timeout_s, toolchain=toolchain)
     # Local AND deferred preparation refuse a base the runtime's
     # snapshot would refuse, by its own cause, without Docker or the base test.
-    refusal = source_fit_refusal(config, cwd=str(root))
+    refusal = (
+        source_fit_refusal(config, cwd=str(root), deadline=deadline)
+        if deadline is not None
+        else source_fit_refusal(config, cwd=str(root))
+    )
     if refusal is not None:
         raise ValueError(refusal)
     requirements = execution_requirements(environment, config, languages=languages, command_digest='sha256:' + '0' * 64)
@@ -417,7 +455,78 @@ def prepare_environment(selection, *, cwd, command, timeout_s, toolchain=None, g
 _RUNTIME_INSTALLED_ROOTS = frozenset({'.venv', 'venv', 'node_modules', '.ormas-install', '.ormas-cache'})
 
 
-def source_fit_refusal(config, *, cwd):
+_PUBLIC_GIT_HARDENING_FLAGS = (
+    '-c', 'core.symlinks=false',
+    '-c', 'core.autocrlf=false',
+    '-c', 'core.eol=lf',
+    '-c', 'filter.lfs.smudge=',
+    '-c', 'filter.lfs.process=',
+    '-c', 'http.followRedirects=false',
+    '-c', 'protocol.file.allow=never',
+    '-c', 'protocol.ext.allow=never',
+)
+
+
+def _kill_posix_process_group(proc):
+    """Terminate a POSIX session group (SIGTERM -> SIGKILL) including surviving helpers."""
+    pgid = proc.pid
+    with suppress(OSError):
+        os.killpg(pgid, signal.SIGTERM)
+    grace_end = time.monotonic() + 0.3
+    while time.monotonic() < grace_end:
+        if proc.poll() is None:
+            with suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=0.02)
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            if proc.poll() is not None:
+                break
+        except OSError:
+            break
+        time.sleep(0.02)
+    with suppress(OSError):
+        os.killpg(pgid, signal.SIGKILL)
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=2.0)
+
+
+def _run_git_with_group_cleanup(argv, *, cwd, env, timeout_s, merge_stderr=False, input_bytes=None):
+    """Run Git with bounded timeout; on POSIX isolate and reap the whole process group."""
+    if timeout_s <= 0:
+        raise subprocess.TimeoutExpired(argv, 0)
+    stderr_target = subprocess.STDOUT if merge_stderr else subprocess.PIPE
+    if os.name == 'nt':
+        kwargs = {
+            'cwd': cwd, 'env': env,
+            'stdout': subprocess.PIPE, 'stderr': stderr_target,
+            'timeout': timeout_s, 'check': False,
+        }
+        if input_bytes is None:
+            kwargs['stdin'] = subprocess.DEVNULL
+        else:
+            kwargs['input'] = input_bytes
+        return subprocess.run(argv, **kwargs)
+    stdin_target = subprocess.DEVNULL if input_bytes is None else subprocess.PIPE
+    proc = subprocess.Popen(
+        argv, cwd=cwd, env=env, stdin=stdin_target,
+        stdout=subprocess.PIPE, stderr=stderr_target,
+        start_new_session=True,
+    )
+    try:
+        stdout_bytes, stderr_bytes = proc.communicate(input=input_bytes, timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        _kill_posix_process_group(proc)
+        raise
+    except BaseException:
+        _kill_posix_process_group(proc)
+        raise
+    return subprocess.CompletedProcess(
+        argv, proc.returncode, stdout=stdout_bytes, stderr=stderr_bytes,
+    )
+
+
+def source_fit_refusal(config, *, cwd, deadline=None):
     """The runtime ``_snapshot`` refusal this clean base would hit, else None.
 
     Inspects the checkout's Git top-level (the tree the verifier copies), not a
@@ -426,8 +535,8 @@ def source_fit_refusal(config, *, cwd):
     --exclude-standard``, frozen gitlinks, file limit, installed artifacts,
     regular files, the profile's ``source_max_bytes``/``max_bytes``, frozen
     locks present and unchanged) with the runtime's cause names. Portable:
-    plain ``subprocess.run`` and ``os.lstat``, no pipe selectors, process
-    groups or descriptor-relative opens, so native Windows deferred
+    plain ``subprocess.run`` on Windows and process-group cleanup on POSIX,
+    no pipe selectors or descriptor-relative opens, so native Windows deferred
     preparation works. Copies nothing and starts no container.
     """
     if 'candidate_argv' in config:
@@ -435,16 +544,18 @@ def source_fit_refusal(config, *, cwd):
     else:
         from . import verifier_runtime as runtime
     env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(Path.home()),
-           "LANG": "C.UTF-8", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+           "LANG": "C.UTF-8", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"}
     if os.name == 'nt':
         env.update({k: os.environ[k] for k in ('SYSTEMROOT', 'PATHEXT', 'USERPROFILE') if k in os.environ})
-    deadline = time.monotonic() + config['limits']['timeout_s']
+    source_deadline = time.monotonic() + config['limits']['timeout_s']
+    effective_deadline = min(source_deadline, deadline) if deadline is not None else source_deadline
     try:
         code, top = _inventory_git(runtime, ['rev-parse', '--show-toplevel'],
-                                   cwd=Path(cwd).resolve(), deadline=deadline, cap=4096, env=env)
+                                   cwd=Path(cwd).resolve(), deadline=effective_deadline, cap=4096, env=env)
         if code or not top.strip():
             return 'source_inventory_unavailable'
-        _inspect_snapshot(runtime, Path(os.fsdecode(top.strip())).resolve(), config, deadline, env)
+        _inspect_snapshot(runtime, Path(os.fsdecode(top.strip())).resolve(), config, effective_deadline, env)
     except runtime.RuntimeRefusal as exc:
         return str(exc)
     except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
@@ -460,11 +571,12 @@ def _inventory_git(runtime, args, *, cwd, deadline, cap, env, warnings=None):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise runtime.RuntimeRefusal('verification_timeout')
+    base_argv = list(runtime.safe_git_argv(*args))
+    argv = [base_argv[0], *_PUBLIC_GIT_HARDENING_FLAGS, *base_argv[1:]]
     try:
-        completed = subprocess.run(runtime.safe_git_argv(*args), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT if warnings is None else subprocess.PIPE,
-                                   timeout=remaining, check=False)
+        completed = _run_git_with_group_cleanup(
+            argv, cwd=cwd, env=env, timeout_s=remaining, merge_stderr=(warnings is None),
+        )
     except subprocess.TimeoutExpired:
         raise runtime.RuntimeRefusal('verification_timeout') from None
     if len(completed.stdout) + len(completed.stderr or b'') > cap:
@@ -808,24 +920,33 @@ def _git_environment():
     return environment
 
 
-def _isolated_git(args, *, cwd, env):
+def _isolated_git(args, *, cwd, env, timeout_s=120, input_bytes=None):
     git = _trusted_tool('git')
-    proc = subprocess.run([str(git), '--literal-pathspecs', '-c', 'credential.helper=', '-c', 'core.hooksPath=' + os.devnull,
+    argv = [str(git), '--literal-pathspecs', '-c', 'credential.helper=', '-c', 'core.hooksPath=' + os.devnull,
         '-c', 'core.fsmonitor=false', '-c', 'protocol.ext.allow=never',
-        '-c', 'protocol.file.allow=never', *args], cwd=str(cwd), env=env,
-        capture_output=True, check=False, timeout=120)
+        '-c', 'protocol.file.allow=never', *args]
+    run_kwargs = {'cwd': str(cwd), 'env': env, 'timeout_s': timeout_s}
+    if input_bytes is not None:
+        run_kwargs['input_bytes'] = input_bytes
+    proc = _run_git_with_group_cleanup(argv, **run_kwargs)
     if proc.returncode != 0:
         raise ValueError('public Git operation failed') from subprocess.CalledProcessError(
             proc.returncode, 'git', stderr=proc.stderr)
     return proc.stdout
 
 
-def public_git(args, *, cwd, index_file=None):
+def public_git(args, *, cwd, index_file=None, timeout_s=120, input_bytes=None, extra_env=None):
     """Credential-free Git never borrows host config, hooks or URL rewrites."""
     env = _git_environment()
+    env['GIT_LFS_SKIP_SMUDGE'] = '1'
     if index_file is not None:
         env['GIT_INDEX_FILE'] = str(index_file)
-    return _isolated_git(args, cwd=cwd, env=env)
+    if extra_env is not None:
+        env.update(extra_env)
+    return _isolated_git(
+        [*_PUBLIC_GIT_HARDENING_FLAGS, *args],
+        cwd=cwd, env=env, timeout_s=timeout_s, input_bytes=input_bytes,
+    )
 
 
 # api.github.com/meta, 2026-09-25. Rotation requires a reviewed runtime update.
@@ -949,8 +1070,17 @@ def _app_read_git(args, *, cwd, repo_url, token, expiry):
     repository_path = parts.path.lstrip('/')
     binding = (parts.scheme, parts.netloc, repository_path.rstrip('/') if nitro else repository_path)
     env = _git_environment()
-    with tempfile.TemporaryDirectory(prefix='ormas-read-') as directory:
-        helper, endpoint = Path(directory) / 'helper.py', str(Path(directory) / 'channel')
+    with tempfile.TemporaryDirectory(prefix='ormas-read-') as directory, ExitStack() as cleanup:
+        helper = Path(directory) / 'helper.py'
+        endpoint_path = Path(directory) / 'channel'
+        if len(os.fsencode(endpoint_path)) >= 108:
+            base = '/tmp' if os.path.isdir('/tmp') and os.access('/tmp', os.W_OK) else directory
+            socket_directory = tempfile.mkdtemp(prefix='ormas-read-channel-', dir=base)
+            cleanup.callback(shutil.rmtree, socket_directory)
+            endpoint_path = Path(socket_directory) / 'channel'
+        if len(os.fsencode(endpoint_path)) >= 108:
+            raise OSError(errno.ENAMETOOLONG, 'AF_UNIX path too long')
+        endpoint = str(endpoint_path)
         fd = os.open(helper, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, 'w') as stream:
             stream.write(_APP_READ_HELPER)
@@ -1107,10 +1237,15 @@ def build_public_artifact(packet, workdir, result_commit, target):
         max_files=packet['execution_requirements']['publication']['max_changed_files'])
 
 
+MAX_GRADED_DELIVERY_BYTES = 64 * 1024 * 1024
+RUNNER_RECEIPTS_MAX_PAGE_LIMIT = 100
+
+
 def graded_delivery_limits(value):
     """Explicit packet bounds; never borrow scratch or public-execution defaults."""
     if (not isinstance(value, Mapping) or set(value) != {'max_bytes', 'max_files'}
-            or any(type(value[key]) is not int or value[key] <= 0 for key in value)):
+            or any(type(value[key]) is not int or value[key] <= 0 for key in value)
+            or value['max_bytes'] > MAX_GRADED_DELIVERY_BYTES):
         raise ValueError('graded_delivery_limits_required')
     return dict(value)
 
@@ -1241,3 +1376,225 @@ def build_raw_file_artifact(policy, workdir, result_commit, target, *, max_bytes
         digest.update(chunk)
     target.seek(0)
     return length, digest.hexdigest(), tree_sha
+
+
+def public_artifact_candidate_commit_sha(*, job_id, commit_timestamp, base_commit, tree_sha):
+    """Deterministic local Git commit SHA matching the gateway's ``candidate_commit_sha``."""
+    if not isinstance(job_id, str) or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', job_id) is None:
+        raise ValueError('public_artifact_job_invalid')
+    if type(commit_timestamp) is not int or commit_timestamp < 0:
+        raise ValueError('public_artifact_binding_mismatch')
+    if not isinstance(base_commit, str) or re.fullmatch(r'[0-9a-f]{40}', base_commit) is None:
+        raise ValueError('public_artifact_base_mismatch')
+    if not isinstance(tree_sha, str) or re.fullmatch(r'[0-9a-f]{40}', tree_sha) is None:
+        raise ValueError('public_artifact_tree_invalid')
+    identity = f'Ormas <outcomes@ormas.ai> {commit_timestamp} +0000'
+    raw = (
+        f'tree {tree_sha}\n'
+        f'parent {base_commit}\n'
+        f'author {identity}\n'
+        f'committer {identity}\n\n'
+        f'ormas: job {job_id}\n'
+    ).encode('utf-8')
+    return hashlib.sha1(f'commit {len(raw)}\0'.encode('ascii') + raw).hexdigest()
+
+
+def materialize_public_artifact_commit(
+    *,
+    packet,
+    workdir,
+    artifact_bytes,
+    expected_artifact_sha256,
+    expected_tree_sha,
+    expected_result_commit,
+    job_id,
+    commit_timestamp,
+):
+    """Validate raw ``ormas.public-artifact.v1`` bytes and materialize ``expected_result_commit`` locally."""
+    validate_public_execution_packet(packet)
+    reqs = packet['execution_requirements']
+    if reqs.get('repository_visibility') != 'public' or 'publication' not in reqs:
+        raise ValueError('public artifact contract required')
+    base_commit = packet['execution_policy']['repo_base_sha']
+    if not isinstance(base_commit, str) or re.fullmatch(r'[0-9a-f]{40}', base_commit) is None:
+        raise ValueError('public_artifact_base_mismatch')
+    if (
+        not isinstance(expected_artifact_sha256, str)
+        or re.fullmatch(r'[0-9a-f]{64}', expected_artifact_sha256) is None
+    ):
+        raise ValueError('public_artifact_digest_invalid')
+    if not isinstance(expected_tree_sha, str) or re.fullmatch(r'[0-9a-f]{40}', expected_tree_sha) is None:
+        raise ValueError('public_artifact_tree_invalid')
+    if (
+        not isinstance(expected_result_commit, str)
+        or re.fullmatch(r'[0-9a-f]{40}', expected_result_commit) is None
+    ):
+        raise ValueError('public_artifact_commit_invalid')
+    expected_from_meta = public_artifact_candidate_commit_sha(
+        job_id=job_id,
+        commit_timestamp=commit_timestamp,
+        base_commit=base_commit,
+        tree_sha=expected_tree_sha,
+    )
+    if expected_from_meta != expected_result_commit:
+        raise ValueError('public_artifact_binding_mismatch')
+
+    if not isinstance(artifact_bytes, (bytes, bytearray)) or len(artifact_bytes) <= 8:
+        raise ValueError('public_artifact_length_invalid')
+    raw_bytes = bytes(artifact_bytes)
+    if hashlib.sha256(raw_bytes).hexdigest() != expected_artifact_sha256:
+        raise ValueError('public_artifact_hash_mismatch')
+
+    header_len = int.from_bytes(raw_bytes[:8], 'big')
+    if header_len <= 0 or header_len > 1_048_576 or 8 + header_len > len(raw_bytes):
+        raise ValueError('public_artifact_header_invalid')
+    try:
+        header = json.loads(raw_bytes[8:8 + header_len].decode('ascii'))
+    except (UnicodeDecodeError, ValueError):
+        raise ValueError('public_artifact_header_invalid') from None
+    if (
+        not isinstance(header, dict)
+        or set(header.keys()) != {'schema_version', 'base_commit', 'tree_sha', 'files'}
+        or header.get('schema_version') != 'ormas.public-artifact.v1'
+        or header.get('base_commit') != base_commit
+        or header.get('tree_sha') != expected_tree_sha
+    ):
+        raise ValueError('public_artifact_header_invalid')
+
+    max_bytes = reqs['limits']['max_bytes']
+    max_files = reqs['publication']['max_changed_files']
+    entries = header['files']
+    if not isinstance(entries, list) or not (0 < len(entries) <= max_files):
+        raise ValueError('public_artifact_file_limit')
+
+    paths = []
+    parsed_entries = []
+    offset = 8 + header_len
+    total_bytes = 0
+    for entry in entries:
+        if (
+            not isinstance(entry, dict)
+            or set(entry.keys()) != {'path', 'op', 'mode', 'byte_len', 'sha256'}
+            or not isinstance(entry.get('path'), str)
+        ):
+            raise ValueError('public_artifact_entry_invalid')
+        path = entry['path']
+        op = entry['op']
+        mode = entry['mode']
+        byte_len = entry['byte_len']
+        sha256_hex = entry['sha256']
+        paths.append(path)
+        if op == 'delete':
+            if mode is not None or type(byte_len) is not int or byte_len != 0 or sha256_hex is not None:
+                raise ValueError('public_artifact_entry_invalid')
+            parsed_entries.append((path, 'delete', None, None))
+        elif op == 'upsert':
+            if (
+                mode not in ('100644', '100755')
+                or type(byte_len) is not int
+                or byte_len < 0
+                or not isinstance(sha256_hex, str)
+                or re.fullmatch(r'[0-9a-f]{64}', sha256_hex) is None
+            ):
+                raise ValueError('public_artifact_entry_invalid')
+            total_bytes += byte_len
+            if total_bytes > max_bytes or offset + byte_len > len(raw_bytes):
+                raise ValueError('public_artifact_byte_limit')
+            blob = raw_bytes[offset:offset + byte_len]
+            offset += byte_len
+            if hashlib.sha256(blob).hexdigest() != sha256_hex:
+                raise ValueError('public_artifact_blob_hash_mismatch')
+            parsed_entries.append((path, 'upsert', mode, blob))
+        else:
+            raise ValueError('public_artifact_entry_invalid')
+
+    if offset != len(raw_bytes):
+        raise ValueError('public_artifact_length_invalid')
+    if paths != sorted(paths):
+        raise ValueError('public_artifact_order_invalid')
+    _validate_raw_file_paths(paths, packet['execution_policy'])
+
+    def _covers(path, prefix):
+        norm = prefix.rstrip('/')
+        return path == norm or path.startswith(norm + '/')
+
+    gitlinks = packet.get('execution_environment', {}).get('repository_gitlinks') or {}
+    if isinstance(gitlinks, Mapping):
+        for path in paths:
+            if any(_covers(path, link) or _covers(link, path) for link in gitlinks):
+                raise ValueError('public_artifact_gitlink_immutable')
+
+    resolved_base = public_git(
+        ['rev-parse', '--verify', f'{base_commit}^{{commit}}'], cwd=workdir,
+    ).decode('ascii').strip()
+    if resolved_base != base_commit:
+        raise ValueError('public_artifact_base_mismatch')
+
+    with tempfile.TemporaryDirectory(prefix='ormas-artifact-idx-') as idx_dir:
+        index_file = Path(idx_dir) / 'index'
+        public_git(['read-tree', base_commit], cwd=workdir, index_file=index_file)
+
+        staged = public_git(['ls-files', '--stage', '-z'], cwd=workdir, index_file=index_file)
+        base_modes = {}
+        base_gitlinks = []
+        for record in staged.split(b'\0'):
+            if not record:
+                continue
+            meta, sep, raw_path = record.partition(b'\t')
+            if not sep:
+                continue
+            mode = meta.decode('ascii', errors='ignore').split(' ', 1)[0]
+            decoded_path = raw_path.decode('utf-8', errors='replace')
+            base_modes[decoded_path] = mode
+            if mode == '160000':
+                base_gitlinks.append(decoded_path)
+        if base_gitlinks:
+            for path in paths:
+                if any(_covers(path, link) or _covers(link, path) for link in base_gitlinks):
+                    raise ValueError('public_artifact_gitlink_immutable')
+
+        index_info = bytearray()
+        for path, op, mode, blob in parsed_entries:
+            if op == 'delete':
+                if base_modes.get(path) not in ('100644', '100755'):
+                    raise ValueError('public_artifact_delete_missing')
+                index_info.extend(f"0 {'0' * 40}\t{path}\0".encode('utf-8'))
+            else:
+                if path in base_modes and base_modes[path] not in ('100644', '100755'):
+                    raise ValueError('public_artifact_file_mode_unsupported')
+                oid = public_git(
+                    ['hash-object', '-w', '--stdin'], cwd=workdir, input_bytes=blob,
+                ).decode('ascii').strip()
+                if re.fullmatch(r'[0-9a-f]{40}', oid) is None:
+                    raise ValueError('public_artifact_blob_hash_mismatch')
+                index_info.extend(f'{mode} {oid}\t{path}\0'.encode('utf-8'))
+
+        public_git(
+            ['update-index', '-z', '--index-info'],
+            cwd=workdir,
+            index_file=index_file,
+            input_bytes=bytes(index_info),
+        )
+        actual_tree = public_git(['write-tree'], cwd=workdir, index_file=index_file).decode('ascii').strip()
+        if actual_tree != expected_tree_sha:
+            raise ValueError('public_artifact_tree_mismatch')
+
+        identity_date = f'{commit_timestamp} +0000'
+        commit_env = {
+            'GIT_AUTHOR_NAME': 'Ormas',
+            'GIT_AUTHOR_EMAIL': 'outcomes@ormas.ai',
+            'GIT_AUTHOR_DATE': identity_date,
+            'GIT_COMMITTER_NAME': 'Ormas',
+            'GIT_COMMITTER_EMAIL': 'outcomes@ormas.ai',
+            'GIT_COMMITTER_DATE': identity_date,
+        }
+        actual_commit = public_git(
+            ['commit-tree', actual_tree, '-p', base_commit],
+            cwd=workdir,
+            input_bytes=f'ormas: job {job_id}\n'.encode('utf-8'),
+            extra_env=commit_env,
+        ).decode('ascii').strip()
+        if actual_commit != expected_result_commit:
+            raise ValueError('public_artifact_commit_mismatch')
+        public_git(['update-ref', 'refs/ormas/result', actual_commit], cwd=workdir)
+        return actual_commit

@@ -158,6 +158,43 @@ def test_missing_verifier_executable_is_a_signed_error_not_a_reject(tmp_path: Pa
     assert len(gateway.decisions[0]["signature_hex"]) == 128
 
 
+def test_provision_toolchain_supplies_trusted_interpreter_realpath(tmp_path: Path) -> None:
+    import pytest
+    from ormas_subnet import skeleton
+    from ormas_subnet.validator import provision_toolchain
+
+    workdir = tmp_path / "wd"
+    workdir.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_fake_py = outside / "python3"
+    outside_fake_py.write_text("#!/bin/sh\necho pwned\n")
+
+    prefix = provision_toolchain(TOOLCHAIN, workdir)
+    assert prefix == str(workdir / ".venv" / "bin")
+    trusted_interps = getattr(prefix, "trusted_interpreters", ())
+    assert trusted_interps
+    # Provisioner-supplied realpath accepts the freshly provisioned .venv.
+    skeleton._reject_escaping_workspace_symlinks(
+        workdir,
+        trusted_venv=workdir / ".venv",
+        trusted_venv_interpreters=trusted_interps,
+    )
+    # Tampering with miner-writable pyvenv.cfg + symlinking .venv/bin/python outside is rejected.
+    (workdir / ".venv" / "pyvenv.cfg").write_text(
+        f"home = {outside}\nbase-executable = {outside_fake_py}\n"
+    )
+    venv_py = workdir / ".venv" / "bin" / "python"
+    venv_py.unlink()
+    venv_py.symlink_to(outside_fake_py)
+    with pytest.raises(ValueError, match=r"workspace_escaping_symlink:\.venv/bin/python"):
+        skeleton._reject_escaping_workspace_symlinks(
+            workdir,
+            trusted_venv=workdir / ".venv",
+            trusted_venv_interpreters=trusted_interps,
+        )
+
+
 @requires_git
 def test_executed_verifier_exit_127_remains_a_reject(tmp_path: Path) -> None:
     import shlex

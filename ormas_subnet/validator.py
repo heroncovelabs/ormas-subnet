@@ -33,7 +33,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import quote
 
 from ._gateway_url import require_secure_gateway_url
@@ -281,6 +281,24 @@ class ToolchainUnavailable(RuntimeError):
     """Declared interpreter missing or venv/pip provision failed."""
 
 
+def _public_execution_packet_from_assignment(assignment: Mapping[str, Any]) -> dict[str, Any]:
+    contract = assignment.get("execution_contract")
+    if contract is None:
+        raise ValueError("execution_contract required")
+    _validate_execution_contract_shape(contract)
+    packet = {name: contract[name] for name in _EXECUTION_CONTRACT_PACKET_FIELDS}
+    packet.update(
+        verification_command=assignment.get("verify_command"),
+        task_features={"languages": contract["execution_requirements"].get("languages")},
+        execution_policy={"repo_base_sha": assignment["base_commit"],
+                          "allowed_paths": assignment["allowed_paths"],
+                          "immutable_paths": assignment["immutable_paths"]},
+    )
+    if assignment.get("toolchain") is not None:
+        packet["toolchain"] = assignment["toolchain"]
+    return packet
+
+
 def validate_assignment_execution(assignment: Mapping[str, Any]) -> bool:
     """Reconstruct the public execution projection before Git or execution.
 
@@ -305,16 +323,7 @@ def validate_assignment_execution(assignment: Mapping[str, Any]) -> bool:
             for path in paths
         ):
             raise ValueError("public_assignment_scope_required")
-    packet = {name: contract[name] for name in _EXECUTION_CONTRACT_PACKET_FIELDS}
-    packet.update(
-        verification_command=assignment.get("verify_command"),
-        task_features={"languages": contract["execution_requirements"].get("languages")},
-        execution_policy={"repo_base_sha": assignment["base_commit"],
-                          "allowed_paths": assignment["allowed_paths"],
-                          "immutable_paths": assignment["immutable_paths"]},
-    )
-    if assignment.get("toolchain") is not None:
-        packet["toolchain"] = assignment["toolchain"]
+    packet = _public_execution_packet_from_assignment(assignment)
     validate_public_execution_packet(packet)
     return True
 
@@ -381,6 +390,21 @@ def validate_toolchain_shape(toolchain: Mapping[str, Any]) -> None:
             raise ToolchainUnavailable("malformed toolchain")
 
 
+class _ProvisionedToolchainPrefix(str):
+    """``<workdir>/.venv/bin`` path carrying provisioner-selected base interpreter realpaths."""
+
+    trusted_interpreters: tuple[str, ...]
+
+    def __new__(
+        cls,
+        path: str,
+        trusted_interpreters: Iterable[str] = (),
+    ) -> "_ProvisionedToolchainPrefix":
+        obj = super().__new__(cls, path)
+        obj.trusted_interpreters = tuple(trusted_interpreters)
+        return obj
+
+
 def provision_toolchain(toolchain: Mapping[str, Any] | None, workdir: Path) -> str | None:
     """Return ``<workdir>/.venv/bin`` to prepend to PATH, or None if no python toolchain."""
     if not isinstance(toolchain, Mapping) or toolchain.get("kind") != "python":
@@ -410,6 +434,11 @@ def provision_toolchain(toolchain: Mapping[str, Any] | None, workdir: Path) -> s
     )
     if created.returncode != 0:
         raise ToolchainUnavailable("python -m venv failed")
+    trusted_interpreters: list[str] = []
+    for candidate in (interpreter, venv / "bin" / "python"):
+        cand_real = os.path.realpath(str(candidate))
+        if cand_real and os.path.isfile(cand_real) and cand_real not in trusted_interpreters:
+            trusted_interpreters.append(cand_real)
     pip_install = toolchain.get("pip_install")
     if isinstance(pip_install, list) and pip_install:
         venv_bin = str(venv / "bin")
@@ -429,7 +458,7 @@ def provision_toolchain(toolchain: Mapping[str, Any] | None, workdir: Path) -> s
         )
         if installed.returncode != 0:
             raise ToolchainUnavailable("pip install failed")
-    return str(venv / "bin")
+    return _ProvisionedToolchainPrefix(str(venv / "bin"), trusted_interpreters)
 
 
 def evidence_digest_hex(fields: Mapping[str, Any]) -> str:
@@ -580,6 +609,16 @@ class OrmasValidatorClient:
         resp.raise_for_status()
         return resp.json()
 
+    def get_assignment_artifact(self, assignment_id: str) -> bytes:
+        """Download raw ``application/vnd.ormas.public-artifact.v1`` bytes for an assignment."""
+        segment = _assignment_path_segment(assignment_id)
+        resp = self._client.get(f"/api/validator/v1/assignments/{segment}/artifact")
+        resp.raise_for_status()
+        content = getattr(resp, "content", None)
+        if not isinstance(content, (bytes, bytearray)):
+            raise ValueError("public_artifact_body_invalid")
+        return bytes(content)
+
     def post_decision(self, assignment_id: str, *, decision: str, signature_hex: str) -> dict[str, Any]:
         segment = _assignment_path_segment(assignment_id)
         resp = self._client.post(
@@ -619,6 +658,114 @@ class _ReviewFlight:
     recv: Any
     assignment: Mapping[str, Any]
     digest: str
+    artifact_path: Path | None = None
+
+
+_DELIVERY_MODE_GITHUB_BRANCH = "github_branch"
+_DELIVERY_MODE_GATEWAY_ARTIFACT = "gateway_artifact"
+_GATEWAY_ARTIFACT_PATH_KEY = "_ormas_gateway_artifact_path"
+_GATEWAY_ARTIFACT_DIR = ".ormas-artifacts"
+_SHA1_HEX_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _validate_gateway_artifact_metadata(assignment: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Validate optional ``gateway_artifact`` metadata; returns None for ``github_branch``."""
+    mode = assignment.get("delivery_mode")
+    if mode is None or mode == _DELIVERY_MODE_GITHUB_BRANCH:
+        return None
+    if mode != _DELIVERY_MODE_GATEWAY_ARTIFACT:
+        raise ValueError("invalid_delivery_mode")
+    if assignment.get("service_level") == "protected" or _is_graded_assignment(assignment):
+        raise ValueError("gateway_artifact_unsupported")
+    contract = assignment.get("execution_contract")
+    if not isinstance(contract, Mapping):
+        raise ValueError("gateway_artifact_unsupported")
+    reqs = contract.get("execution_requirements")
+    if (
+        not isinstance(reqs, Mapping)
+        or reqs.get("repository_visibility") != "public"
+        or "publication" not in reqs
+    ):
+        raise ValueError("gateway_artifact_unsupported")
+    if assignment.get("repo_credential") is not None:
+        raise ValueError("public repository credential forbidden")
+    artifact_sha256 = assignment.get("artifact_sha256")
+    tree_sha = assignment.get("artifact_tree_sha")
+    commit_timestamp = assignment.get("artifact_commit_timestamp")
+    if not isinstance(artifact_sha256, str) or _SHA256_HEX_RE.fullmatch(artifact_sha256) is None:
+        raise ValueError("public_artifact_digest_invalid")
+    if not isinstance(tree_sha, str) or _SHA1_HEX_RE.fullmatch(tree_sha) is None:
+        raise ValueError("public_artifact_tree_invalid")
+    if type(commit_timestamp) is not int or commit_timestamp < 0:
+        raise ValueError("public_artifact_binding_mismatch")
+    from .outcomes_support import public_artifact_candidate_commit_sha
+
+    expected_commit = public_artifact_candidate_commit_sha(
+        job_id=str(assignment.get("job_id") or ""),
+        commit_timestamp=commit_timestamp,
+        base_commit=str(assignment.get("base_commit") or ""),
+        tree_sha=tree_sha,
+    )
+    if expected_commit != assignment.get("result_commit"):
+        raise ValueError("public_artifact_binding_mismatch")
+    return {
+        "artifact_sha256": artifact_sha256,
+        "artifact_tree_sha": tree_sha,
+        "artifact_commit_timestamp": commit_timestamp,
+    }
+
+
+def _unlink_artifact_file(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        if not path.is_symlink():
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _stage_gateway_artifact(
+    daemon: ValidatorDaemon,
+    assignment: Mapping[str, Any],
+    meta: Mapping[str, Any],
+) -> Path:
+    """Download, verify SHA-256, and stage a gateway artifact in a private temp file."""
+    aid = require_assignment_id(assignment.get("assignment_id"))
+    raw = daemon.client.get_assignment_artifact(aid)
+    max_bytes = assignment["execution_contract"]["execution_requirements"]["limits"]["max_bytes"]
+    if len(raw) <= 8 or len(raw) > max_bytes + 1_048_576 + 8:
+        raise ValueError("public_artifact_length_invalid")
+    if hashlib.sha256(raw).hexdigest() != meta["artifact_sha256"]:
+        raise ValueError("public_artifact_hash_mismatch")
+    staging_dir = daemon.config.workdir_root / _GATEWAY_ARTIFACT_DIR
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    path = staging_dir / f"{aid}.{uuid.uuid4().hex}.artifact"
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+    except BaseException:
+        _unlink_artifact_file(path)
+        raise
+    return path
+
+
+def _take_gateway_artifact_path(assignment: dict[str, Any], *, workdir_root: Path) -> Path | None:
+    raw = assignment.pop(_GATEWAY_ARTIFACT_PATH_KEY, None)
+    if not isinstance(raw, str) or not raw:
+        return None
+    staging_root = (workdir_root / _GATEWAY_ARTIFACT_DIR).resolve()
+    candidate = Path(raw)
+    if candidate.is_symlink():
+        return None
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return None
+    if resolved.parent != staging_root or not resolved.is_file():
+        return None
+    return resolved
 
 
 def _with_usable_read_credential(client: Any, assignment: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -672,20 +819,26 @@ def review_assignment(workdir_root: str, assignment: Mapping[str, Any]) -> str |
         return None  # Gateway-operated Graded acceptance, never a public decision.
     payload = dict(assignment)
     token = _take_protected_read_token(payload)
+    root_path = Path(workdir_root)
+    artifact_path = _take_gateway_artifact_path(payload, workdir_root=root_path)
     assignment = payload
     reviewer = ValidatorDaemon(
         client=None,  # type: ignore[arg-type]
-        config=ValidatorConfig(workdir_root=Path(workdir_root)),
+        config=ValidatorConfig(workdir_root=root_path),
         sign_fn=_child_sign_refused,
     )
     if token is not None:
         reviewer._protected_tokens[str(assignment.get("assignment_id"))] = token
-    workdir = reviewer._clone_with_retry(assignment)
-    if workdir is None:
-        return "error"
+    if artifact_path is not None:
+        reviewer._gateway_artifact_paths[str(assignment.get("assignment_id"))] = artifact_path
     try:
+        workdir = reviewer._clone_with_retry(assignment)
+        if workdir is None:
+            return "error"
         return reviewer._decide(assignment, workdir)
     finally:
+        reviewer._gateway_artifact_paths.pop(str(assignment.get("assignment_id")), None)
+        _unlink_artifact_file(artifact_path)
         reviewer._release_workdir(assignment)
 
 
@@ -722,6 +875,7 @@ def _finish_flight(flight: _ReviewFlight, poll_interval_s: float) -> None:
     except OSError:
         pass
     _release_process(flight.proc)
+    _unlink_artifact_file(flight.artifact_path)
 
 
 _STILL_RUNNING = object()
@@ -927,6 +1081,22 @@ def _dispatch_reviews(
             if token is None:
                 continue  # nothing posted; the next poll attests again
             payload[_PROTECTED_TOKEN_KEY] = {"token": token.token, "expires_at": token.expires_at}
+        artifact_path: Path | None = None
+        gateway_meta = _validate_gateway_artifact_metadata(readable)
+        if gateway_meta is not None:
+            try:
+                artifact_path = _stage_gateway_artifact(daemon, readable, gateway_meta)
+            except Exception as exc:
+                if _is_gateway_call_error(exc):
+                    _log_gateway_failure("get_assignment_artifact", exc)
+                    continue
+                if isinstance(exc, (ValueError, OSError)):
+                    daemon._review_error(readable, exc, action="artifact download")
+                    _remember_post(daemon, pending, assignment, digest, "error")
+                    started += 1
+                    continue
+                raise
+            payload[_GATEWAY_ARTIFACT_PATH_KEY] = str(artifact_path)
         recv_conn, send_conn = ctx.Pipe(duplex=False)
         # Look up the entry here so a test can substitute a picklable fake.
         # The signing key is not an argument.
@@ -941,10 +1111,12 @@ def _dispatch_reviews(
         except Exception:
             send_conn.close()
             recv_conn.close()
+            _unlink_artifact_file(artifact_path)
             raise
         send_conn.close()
         in_flight[aid] = _ReviewFlight(
             proc=proc, recv=recv_conn, assignment=assignment, digest=digest,
+            artifact_path=artifact_path,
         )
         started += 1
     return started
@@ -1066,6 +1238,7 @@ def _stop_reviews(in_flight: dict[Any, _ReviewFlight], poll_interval_s: float) -
         except OSError:
             pass
         _release_process(flight.proc)
+        _unlink_artifact_file(flight.artifact_path)
     in_flight.clear()
 
 
@@ -1087,6 +1260,7 @@ class ValidatorDaemon:
         # A ProtectedAssignmentAttestor when this checker runs in the attested CVM.
         self.protected = protected
         self._protected_tokens: dict[str, Any] = {}
+        self._gateway_artifact_paths: dict[str, Path] = {}
 
     def register(self, *, pubkey_hex: str, current_sign_fn: SignFn | None = None,
                  slots: int | None = None, slot_proof: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -1169,7 +1343,13 @@ class ValidatorDaemon:
                 self._protected_clone(assignment, workdir)
                 return workdir
             if validate_assignment_execution(assignment):
-                from .outcomes_support import validate_repository_credential, repository_git, public_git
+                from .outcomes_support import (
+                    materialize_public_artifact_commit,
+                    public_git,
+                    repository_git,
+                    validate_repository_credential,
+                )
+                gateway_meta = _validate_gateway_artifact_metadata(assignment)
                 visibility = assignment['execution_contract']['execution_requirements']['repository_visibility']
                 repo_url, credential = assignment.get('repo_url'), assignment.get('repo_credential')
                 if visibility == 'private' and _app_read_expired(credential):
@@ -1181,11 +1361,33 @@ class ValidatorDaemon:
                     repository_git(args, cwd=workdir.parent, repo_url=repo_url, credential=credential)
                 else:
                     public_git(args, cwd=workdir.parent)
+                if gateway_meta is not None:
+                    aid = require_assignment_id(assignment.get("assignment_id"))
+                    staged_path = getattr(self, "_gateway_artifact_paths", {}).get(aid)
+                    if staged_path is not None:
+                        artifact_bytes = staged_path.read_bytes()
+                    elif self.client is not None:
+                        artifact_bytes = self.client.get_assignment_artifact(aid)
+                    else:
+                        raise GitError("gateway artifact unavailable")
+                    materialize_public_artifact_commit(
+                        packet=_public_execution_packet_from_assignment(assignment),
+                        workdir=workdir,
+                        artifact_bytes=artifact_bytes,
+                        expected_artifact_sha256=gateway_meta["artifact_sha256"],
+                        expected_tree_sha=gateway_meta["artifact_tree_sha"],
+                        expected_result_commit=str(assignment["result_commit"]),
+                        job_id=str(assignment["job_id"]),
+                        commit_timestamp=gateway_meta["artifact_commit_timestamp"],
+                    )
                 return workdir
             # The read credential is served by the gateway per assignment and exists on disk only for this clone; later checkout/diff need no credential.
-            with _credential_git_env(assignment.get("repo_credential")) as env:
-                _run_git(["clone", str(assignment["repo_url"]), str(workdir)], cwd=workdir.parent, env=env)
-        except (GitError, ValueError, OSError, subprocess.SubprocessError) as exc:
+            repo_url = str(assignment["repo_url"])
+            with _credential_git_env(assignment.get("repo_credential"), repo_url=repo_url) as env:
+                _run_git(["clone", repo_url, str(workdir)], cwd=workdir.parent, env=env)
+        except Exception as exc:
+            if not isinstance(exc, (GitError, ValueError, OSError, subprocess.SubprocessError)) and not _is_gateway_call_error(exc):
+                raise
             shutil.rmtree(workdir, ignore_errors=True)  # drop git's partial clone
             raise GitError('repository clone failed') from exc
         return workdir
@@ -1305,16 +1507,24 @@ class ValidatorDaemon:
             _run_git(["checkout", base_commit], cwd=workdir)
         except GitError as exc:
             return self._review_error(assignment, exc)
+        trusted_venv_interpreters = (
+            getattr(prefix, "trusted_interpreters", None)
+            if prefix is not None
+            else None
+        )
+
         def verify(phase):
             if evidence_root(verify_command) is None:
                 return _run_verify_command(verify_command, cwd=workdir, path_prefix=prefix,
                                            raise_setup_errors=True,
                                            trusted_public_python=public_execution,
-                                           timeout_s=verify_timeout_s)
+                                           timeout_s=verify_timeout_s,
+                                           trusted_venv_interpreters=trusted_venv_interpreters)
             return _run_verify_command(verify_command, cwd=workdir, path_prefix=prefix,
                                        raise_setup_errors=True,
                                        trusted_public_python=public_execution,
                                        timeout_s=verify_timeout_s,
+                                       trusted_venv_interpreters=trusted_venv_interpreters,
                                        evidence_identity={
                 "job_id": assignment.get("job_id"), "role": "validator",
                 "assignment_id": assignment.get("assignment_id"), "phase": phase,
@@ -1400,6 +1610,7 @@ class ValidatorDaemon:
             if digest != expected_digest:
                 raise ValueError("assignment_evidence_mismatch")
             validate_assignment_execution(assignment)
+            _validate_gateway_artifact_metadata(assignment)
         except (ValueError, KeyError, TypeError, AttributeError):
             return ("error", expected_digest)
         return ("review", expected_digest)
