@@ -150,6 +150,7 @@ def test_clone_warning_preserves_underlying_stderr(tmp_path, monkeypatch, caplog
             return subprocess.CompletedProcess(argv, 128, stdout=b"", stderr=stderr.encode())
 
         monkeypatch.setattr(support.subprocess, "run", git)
+        monkeypatch.setattr(support, "_run_git_with_group_cleanup", git)
     else:
         def git(*args, **kwargs):
             raise GitError(stderr)

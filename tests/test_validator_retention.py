@@ -1,6 +1,5 @@
 """Completed review clones have no reader: posts use a signed decision, re-reviews clone anew."""
 
-from pathlib import Path
 import pytest
 from ormas_subnet import validator as v
 

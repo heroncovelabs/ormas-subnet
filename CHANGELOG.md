@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.0.5 — 2026-11-30
+
+- Miners publish results through gateway-backed `gateway_artifact` delivery, and
+  validators replay delivered commits locally before running verification.
+- Hardened repository, verifier, and SSH boundaries: trusted executable and
+  interpreter resolution, escaping workspace symlink and hardlink checks,
+  `gitattributes` and `file`/`ext` protocol guards, and clean group teardown in
+  isolated git calls.
+- Graded completion payloads include the held artifact digest, and Protected
+  miner shells bind execution to opt-in claim authority with two-route
+  protected inference relay support.
+- Updated the admitted measured Nitro Protected miner manifest to
+  `7a2724ffb2a2c198b79d1af909914410bfea01135b72aea1f62aa4f610bb676b`.
+- Resolved the test-suite Ruff lint errors deferred from 0.0.4.
+- Upgrade as for 0.0.4: drain running leases and awards on the old build, back up
+  state, then register again and run `ormas-miner doctor`.
+
 ## 0.0.4 — 2026-11-15
 
 - The reference miner answers Graded rounds, including offer-window awards, and

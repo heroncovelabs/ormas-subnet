@@ -317,25 +317,31 @@ def _protected_env(args: argparse.Namespace) -> int:
         values["ORMAS_AUTHORIZATION_JSON"] = sealed_json("ORMAS_AUTHORIZATION_JSON", record)
     elif not args.cell_bounds or not args.approved_by:
         raise ValueError("ORMAS_CELL_BOUNDS: supply bounds and --approved-by or --authorization-file")
-    relay = RELAY_PRESETS.get(args.relay) or ("saygm-frontier" if args.relay_policy_file else None)
-    if not relay and (args.relay_model or args.provider_key_file):
+    relay = RELAY_PRESETS.get(args.relay)
+    if not relay and (args.relay_model or args.provider_key_file) and not args.relay_policy_file:
         raise ValueError("ORMAS_PROTECTED_RELAY_POLICY_JSON: --relay-model/--provider-key-file need --relay")
     try:
         worker = parse_worker_env(read_input(args.worker_env_file, "MINER_WORKER_ENV_JSON"),
-                                  relay_mode=relay is not None)
+                                  relay_mode=bool(relay or args.relay_policy_file))
     except ValueError:
         raise ValueError("MINER_WORKER_ENV_JSON: invalid worker environment object") from None
     policy_text = digest = None
-    if relay:
-        # Shell-only: the policy (private model ids + salt) and the provider key
-        # never enter MINER_WORKER_ENV_JSON; the worker reaches inference via the relay.
+    if relay or args.relay_policy_file:
+        # Shell-only: private model ids, salt and route keys never enter the worker env.
         if args.relay_policy_file:
             if args.relay_model:
                 raise ValueError("ORMAS_PROTECTED_RELAY_POLICY_JSON: use --relay-policy-file OR --relay-model")
             policy_text, digest = read_relay_policy(
                 read_input(args.relay_policy_file, "ORMAS_PROTECTED_RELAY_POLICY_JSON"))
-            if json_object(policy_text)["provider"] != relay:
-                raise ValueError("ORMAS_PROTECTED_RELAY_POLICY_JSON: policy kind differs from --relay")
+            document = json_object(policy_text)
+            if "routes" in document:
+                if relay is not None:
+                    raise ValueError("ORMAS_PROTECTED_RELAY_POLICY_JSON: multi-route policy has no --relay preset")
+                relay = "multi-route"
+            else:
+                relay = relay or "saygm-frontier"
+                if document["provider"] != relay:
+                    raise ValueError("ORMAS_PROTECTED_RELAY_POLICY_JSON: policy kind differs from --relay")
         else:
             if not args.relay_model:
                 raise ValueError("ORMAS_PROTECTED_RELAY_POLICY_JSON: --relay needs --relay-model (repeatable) "
@@ -343,11 +349,27 @@ def _protected_env(args: argparse.Namespace) -> int:
             policy_text, digest = relay_policy(relay, args.relay_model)
         sealed_json("ORMAS_PROTECTED_RELAY_POLICY_JSON", json_object(policy_text))
         values["ORMAS_PROTECTED_RELAY_POLICY_JSON"] = policy_text
-        credential_env = RELAY_KINDS[relay][1]
-        if not args.provider_key_file:
-            raise ValueError(f"{credential_env}: relay mode needs --provider-key-file")
-        values[credential_env] = relay_credential(credential_env, read_input(
-            args.provider_key_file, credential_env).removesuffix("\n"))
+        key_files = args.provider_key_file or []
+        if relay == "multi-route":
+            expected = {RELAY_KINDS[route["provider"]][1] for route in document["routes"]}
+            named_files = {}
+            for item in key_files:
+                name, separator, path = item.partition("=")
+                if not separator or name in named_files or name not in expected or not path:
+                    raise ValueError("relay mode needs KEY_ENV=path for each multi-route provider key")
+                named_files[name] = path
+            if set(named_files) != expected:
+                missing = sorted(expected - set(named_files))
+                raise ValueError(f"{missing[0]}: relay mode needs --provider-key-file {missing[0]}=path")
+            for credential_env in sorted(expected):
+                values[credential_env] = relay_credential(credential_env, read_input(
+                    named_files[credential_env], credential_env).removesuffix("\n"))
+        else:
+            credential_env = RELAY_KINDS[relay][1]
+            if len(key_files) != 1:
+                raise ValueError(f"{credential_env}: relay mode needs --provider-key-file")
+            values[credential_env] = relay_credential(credential_env, read_input(
+                key_files[0], credential_env).removesuffix("\n"))
     values["MINER_WORKER_ENV_JSON"] = sealed_json("MINER_WORKER_ENV_JSON", worker)
     if args.registry_auth_file:
         values["MINER_WORKER_REGISTRY_AUTH"] = sealed_text(
@@ -576,7 +598,8 @@ def main(argv: list[str] | None = None) -> int:
             sub.add_argument("--relay-model", action="append", default=[],
                              help="Permitted provider model id; repeatable; required with --relay unless --relay-policy-file")
             sub.add_argument("--relay-policy-file", help="Reuse a saved relay-policy.json (same digest)")
-            sub.add_argument("--provider-key-file", help="Private file holding the relay's provider key")
+            sub.add_argument("--provider-key-file", action="append", default=[],
+                             help="Private provider key file; repeat as KEY_ENV=path for a multi-route policy")
             sub.add_argument("--out", required=True, help="Sealed env output path (mode 0600)")
             sub.add_argument("--force", action="store_true", help="Replace env and companion output files")
             return _protected_env(sub.parse_args(argv[1:]))

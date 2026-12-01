@@ -109,7 +109,9 @@ def test_public_verify_launcher_preserves_warm_cache(tmp_path, monkeypatch):
 
     monkeypatch.setattr(skeleton.subprocess, "run", run)
 
-    assert skeleton._run_verify_command("python3 -V", cwd=tmp_path) == 0
+    assert skeleton._run_verify_command(
+        "python3 -V", cwd=tmp_path, trusted_public_python=True,
+    ) == 0
     assert calls == [
         "https://pypi.org/pypi/pytest/1.0/json",
         "https://files.pythonhosted.org/packages/" + filename,

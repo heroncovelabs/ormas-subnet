@@ -138,10 +138,10 @@ def run(tmp_path, monkeypatch):
     original_credentials = miner_module._credential_git_env
 
     @contextmanager
-    def credentials(value):
+    def credentials(value, *args, **kwargs):
         if value is not None:
             state['credentials'].append(value)
-        with original_credentials(value) as env:
+        with original_credentials(value, *args, **kwargs) as env:
             yield env
 
     monkeypatch.setattr(miner_module, '_public_git', public_git)
@@ -507,3 +507,40 @@ def test_heartbeat_503_during_graded_upload_retries_and_holds(run, monkeypatch, 
     assert not miner.cancelled.is_set() and not miner.last_run.get('lease_lost')
     assert _store(miner).pending() is None
     assert state['solves'] == 1
+
+
+@pytest.mark.real_verifier_sandbox
+@pytest.mark.parametrize('verify_cmd', ['test -f value.txt', "python3 -c 'print(1)'"])
+def test_non_catalog_graded_command_refused_and_never_trusted_public_python(
+    run, monkeypatch, verify_cmd,
+):
+    miner, state, draft = run
+    object.__setattr__(draft, 'verify_command', verify_cmd)
+    monkeypatch.setattr(miner_module, '_verifier_bwrap_path', lambda: None)
+
+    real_verify = miner_module._run_verify_command
+    seen_verify: list[tuple[bool, int]] = []
+
+    def spy_verify(cmd, **kwargs):
+        trusted = bool(kwargs.get('trusted_public_python', False))
+        rc = real_verify(cmd, **kwargs)
+        seen_verify.append((trusted, rc))
+        return rc
+
+    real_subproc_run = miner_module.subprocess.run
+
+    def guard_subproc_run(argv, *args, **kwargs):
+        if argv and argv[0] not in ('git',) and not str(argv[0]).endswith('/git'):
+            raise AssertionError(f'non-catalog graded verifier must not execute unsandboxed: {argv!r}')
+        return real_subproc_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(miner_module, '_run_verify_command', spy_verify)
+    monkeypatch.setattr(miner_module.subprocess, 'run', guard_subproc_run)
+
+    assert miner.run_once() is True
+    assert seen_verify == [(False, 98)]
+    assert state['uploads'] == []
+    assert len(state['completions']) == 1
+    body = state['completions'][0]
+    assert body['terminal']['verification_state'] == 'failed'
+    assert body['capture']['attempts'] == [{'verify_exit_code': 98}]

@@ -103,6 +103,7 @@ class PublicRecovery:
             capture_version = (
                 body.get("completion_capture_version") if isinstance(body, dict) else None
             )
+            delivery_mode = body.get("delivery_mode") if isinstance(body, dict) else None
             if (not isinstance(body, dict)
                     or envelope["sha256"] != hashlib.sha256(_encoded(body)).hexdigest()
                     or body["version"] not in {1, 2} or body["gateway"] != self.namespace
@@ -110,6 +111,10 @@ class PublicRecovery:
                     or (capture_version is not None and (
                         type(capture_version) is not int
                         or capture_version != _COMPLETION_CAPTURE_VERSION
+                    ))
+                    or (delivery_mode is not None and (
+                        not isinstance(delivery_mode, str)
+                        or delivery_mode not in {"github_branch", "gateway_artifact"}
                     ))
                     or body["stage"] not in {"claimed", "artifact", "completion"}
                     or any(not isinstance(body[key], str) or not body[key]
@@ -173,6 +178,12 @@ class PublicRecovery:
             if previous["packet_hash"] != draft.work_packet_sha256:
                 raise RecoveryRequired("repeated public lease changed its packet")
             raise RecoveryRequired("gateway re-served an acknowledged public lease")
+        delivery_mode = getattr(draft, "delivery_mode", None)
+        if delivery_mode is not None and (
+            not isinstance(delivery_mode, str)
+            or delivery_mode not in {"github_branch", "gateway_artifact"}
+        ):
+            raise RecoveryRequired("public recovery identity mismatch")
         # Version 2 records are created only by miners whose artifact builder
         # independently enforces the frozen allowed/immutable path policy.
         body = {"version": 2, "gateway": self.namespace, "runner_id": self.runner_id,
@@ -181,6 +192,8 @@ class PublicRecovery:
                 "repo_url": draft.repo_url, "work_packet": dict(draft.work_packet),
                 "stage": "claimed",
                 "completion_capture_version": _COMPLETION_CAPTURE_VERSION}
+        if delivery_mode is not None:
+            body["delivery_mode"] = delivery_mode
         if getattr(lease, "offer_kind", None) == "limit":
             body["lease"] = lease.to_wire()
         self.save(body)

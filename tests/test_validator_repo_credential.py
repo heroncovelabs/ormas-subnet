@@ -100,3 +100,56 @@ def test_no_credential_is_todays_behaviour(tmp_path: Path) -> None:
     daemon.register(pubkey_hex=pub)
     assert daemon.run_once() is True
     assert gateway.decisions[0]["decision"] == "accept"
+
+
+@requires_git
+def test_credentialless_ssh_clone_pins_github_and_refuses_unpinned_host(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    import pytest
+    from ormas_subnet.skeleton import GitError
+
+    seen_clones: list[tuple[list[str], dict[str, str]]] = []
+
+    def spy_run_git(args, *, cwd, env=None):
+        seen_clones.append((list(args), dict(env or {})))
+        return ""
+
+    monkeypatch.setattr("ormas_subnet.validator._run_git", spy_run_git)
+    sign_fn, _pub = make_ed25519_signer("11" * 32)
+    daemon = ValidatorDaemon(None, ValidatorConfig(workdir_root=tmp_path / "vw"), sign_fn)
+
+    gh_url = "git@github.com:acme/demo.git"
+    daemon._clone({"assignment_id": "asgn_gh", "repo_url": gh_url, "repo_credential": None})
+    assert len(seen_clones) == 1
+    assert seen_clones[0][0][:2] == ["clone", gh_url]
+    ssh_cmd = seen_clones[0][1].get("GIT_SSH_COMMAND", "")
+    assert "StrictHostKeyChecking=yes" in ssh_cmd
+    assert "GlobalKnownHostsFile=/dev/null" in ssh_cmd
+    assert "IdentitiesOnly=yes" in ssh_cmd
+    assert " -i " not in ssh_cmd
+
+    with pytest.raises(GitError, match="repository clone failed") as exc_info:
+        daemon._clone(
+            {"assignment_id": "asgn_evil", "repo_url": "git@evil.example:acme/demo.git", "repo_credential": None},
+        )
+    assert "unpinned SSH remote host" in str(exc_info.value.__cause__)
+    assert len(seen_clones) == 1
+
+    # Omitted-user SCP syntax (github.com:org/repo.git) gets pinned GitHub SSH host-key enforcement.
+    gh_omitted_user = "github.com:acme/demo.git"
+    daemon._clone({"assignment_id": "asgn_gh_nouser", "repo_url": gh_omitted_user, "repo_credential": None})
+    assert len(seen_clones) == 2
+    assert seen_clones[1][0][:2] == ["clone", gh_omitted_user]
+    ssh_cmd_2 = seen_clones[1][1].get("GIT_SSH_COMMAND", "")
+    assert "StrictHostKeyChecking=yes" in ssh_cmd_2
+    assert "GlobalKnownHostsFile=/dev/null" in ssh_cmd_2
+    assert "IdentitiesOnly=yes" in ssh_cmd_2
+
+    # Omitted-user SCP syntax to a non-GitHub host fails closed as unpinned SSH.
+    with pytest.raises(GitError, match="repository clone failed") as exc_info_2:
+        daemon._clone(
+            {"assignment_id": "asgn_evil_nouser", "repo_url": "evil.example:acme/demo.git", "repo_credential": None},
+        )
+    assert "unpinned SSH remote host" in str(exc_info_2.value.__cause__)
+    assert len(seen_clones) == 2

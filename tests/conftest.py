@@ -129,6 +129,40 @@ def _scrub_ambient_credentials(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "real_verifier_sandbox: test unpatched fail-closed bwrap verifier isolation",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _legacy_verifier_sandbox_shim(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest,
+) -> None:
+    """Allow legacy public_subnet unit fixtures to exercise skeleton/validator seams on non-Linux hosts.
+
+    Production ``skeleton._run_verify_command`` enforces ``bwrap --unshare-all``
+    with fail-closed refusal (F26). Tests marked ``real_verifier_sandbox`` run
+    with the unpatched production sandbox check.
+    """
+    if request.node.get_closest_marker("real_verifier_sandbox") is not None:
+        return
+    from ormas_subnet import skeleton
+
+    shim_env: dict[str, str] = {}
+
+    def _shim_bwrap_argv(_bwrap, argv, *, sandbox_env=None, **_kwargs):
+        shim_env.clear()
+        if sandbox_env:
+            shim_env.update(sandbox_env)
+        return list(argv)
+
+    monkeypatch.setattr(skeleton, "_verifier_bwrap_path", lambda: "/usr/bin/bwrap")
+    monkeypatch.setattr(skeleton, "_bwrap_verifier_argv", _shim_bwrap_argv)
+    monkeypatch.setattr(skeleton, "_VERIFIER_BWRAP_HOST_ENV", shim_env)
+
+
 @pytest.fixture(autouse=True)
 def _git_identity_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for key, value in {

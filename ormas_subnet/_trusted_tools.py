@@ -32,7 +32,8 @@ def _mode_writable_by_service(info: os.stat_result) -> bool:
     uid = os.geteuid()
     groups = {os.getegid(), *os.getgroups()}
     if info.st_uid == uid:
-        return bool(info.st_mode & stat.S_IWUSR)
+        # The owner can chmod a read-only (e.g. 0555) file or directory back to writable.
+        return True
     if info.st_gid in groups:
         return bool(info.st_mode & stat.S_IWGRP)
     return bool(info.st_mode & stat.S_IWOTH)
@@ -82,3 +83,63 @@ def trusted_executable(name: str) -> Path:
         return resolved
 
     raise TrustedExecutableUnavailable(f"trusted {name} executable unavailable")
+
+
+def trusted_path_directory_for(
+    name: str,
+    *,
+    search_path: str | None = None,
+    forbidden_shadows: tuple[str, ...] = (),
+) -> Path | None:
+    """Return the first service-immutable PATH directory providing ``name``.
+
+    Used for operator-installed root-owned wrappers (such as a rootless Docker
+    wrapper in ``/opt/.../docker-bin/docker``) placed ahead of system bins in
+    ``PATH``.  Relative entries, ``..`` segments, service-writable directories
+    or ancestors, symlinks with replaceable parents or targets, and non-system
+    directories shadowing ``forbidden_shadows`` are skipped.
+    """
+    if not isinstance(name, str) or _TOOL_NAME.fullmatch(name) is None:
+        return None
+    raw_path = os.environ.get("PATH", "") if search_path is None else search_path
+    if not raw_path:
+        return None
+
+    for entry in raw_path.split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            continue
+        directory = Path(entry)
+        if ".." in directory.parts:
+            continue
+        try:
+            resolved_dir = directory.resolve(strict=True)
+            dir_info = resolved_dir.stat()
+        except OSError:
+            continue
+        if not stat.S_ISDIR(dir_info.st_mode):
+            continue
+        candidate = directory / name
+        try:
+            resolved = candidate.resolve(strict=True)
+            info = resolved.stat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or not os.access(resolved, os.X_OK):
+            continue
+
+        protected = (*_lineage(directory), *_lineage(resolved_dir), *_lineage(resolved))
+        if any(_service_can_replace(path) for path in protected):
+            continue
+
+        if (
+            resolved_dir not in _SYSTEM_EXECUTABLE_DIRS
+            and directory not in _SYSTEM_EXECUTABLE_DIRS
+        ):
+            if any(
+                os.path.lexists(directory / shadow)
+                or os.path.lexists(resolved_dir / shadow)
+                for shadow in forbidden_shadows
+            ):
+                continue
+        return resolved_dir
+    return None
