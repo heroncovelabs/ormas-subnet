@@ -35,22 +35,38 @@ follows these; where any document here disagrees with this page, this page wins.
 8. **Chain weights.** Accepted delivery is a gate; weight is linear in settled value under a
    per-hotkey cap; a miner with no chain identity mapping earns nothing.
 
-## Implementation status (2026-10-02)
+## Implementation status (2026-12-02)
 
 Bounded-packet (public-profile) jobs send a committed-file artifact to the gateway
 for publication. Public-repository jobs clone anonymously; private-repository jobs
 use a per-job read credential for both miners and validators, with the Standard/Protected
 service level stated separately. Same-tenant legacy jobs settle on the miner's own
 report plus scope and commit checks. The network does not enforce the miner's sandbox,
-egress or retention. These are implementation gaps against §§6–7. Chain weights
-(§8) are planned and not yet implemented.
+egress or retention. These are implementation gaps against §§6–7.
 
-## Not yet decided
+Chain weights (§8) are live. Accepted delivery freezes an emission target and
+validators convert frozen targets into SN76 weights under the published policy;
+see [the miner contract](CONTRACT.md#how-you-are-scored). SDK `v0.0.5+` supports
+Standard Verified and public-repository Standard Graded for qualified external
+miners admitted by Ormas. Protected Graded is invite-only Early Access on
+operator-managed AWS Nitro infrastructure, with outside-miner supply deferred.
 
-Commercial terms for external miners; assigned-validator count, decision timeouts, and
-spot-check fraction (to be set from measurements on the development subnet); validator
-collateral; the client dispute window; the validator fee share. None of these values appear in
-this repository until the owner sets them.
+## Cohort terms and remaining design choices
+
+The admitted external cohort receives the standing acceptance and Graded terms
+during onboarding and affirms consent before offering. Exact pre-offer policy
+negotiation for general third-party bidding remains a roadmap item; see
+[Public tasks](PUBLIC_TASKS.md) and [Protocol](protocol.md).
+
+[`MINER_TERMS.md`](../MINER_TERMS.md) is the owner/counsel-controlled destination
+for miner legal terms. Read its status banner together with the applicable signed
+agreement and gateway terms. These design decisions do not amend or activate legal
+terms.
+
+Remaining owner calls cover assigned-validator count, decision timeouts and
+spot-check fraction beyond the current operator-run-v3 deployment; validator
+collateral; the client dispute window; and the validator fee share. None of those
+values is invented by this repository.
 
 ## Vocabulary
 

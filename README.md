@@ -6,12 +6,21 @@
 
 Bittensor subnet 76 · operated by Heron Cove LLC · protocol, thin client, reference miner and reference validator: MIT.
 
-**September 23 development candidate:** start with [Public tasks and supported
-environments](docs/PUBLIC_TASKS.md). It documents automatic isolated preparation,
-public repository publication, profile qualification, independent acceptance and
-restart recovery. A `paid` receipt on `api.ormas.ai` today reflects one
-operator-run validator. Independent validator admission and the combined
-validator service remain release work.
+**Current availability (SDK `v0.0.5+`):** Standard Verified and
+public-repository Standard Graded are available to qualified external miners
+admitted by Ormas. Protected Graded is invite-only Early Access on
+operator-managed AWS Nitro infrastructure; outside-miner supply remains closed.
+Start with [Public tasks and supported environments](docs/PUBLIC_TASKS.md) and
+[Install and connect](docs/INSTALL.md). Installation, registration and polling
+are separate steps from Graded tenant admission and exact catalog/profile
+qualification.
+
+Live product availability is published in the
+[public catalog](https://api.ormas.ai/v1/public/catalog.json), with
+[public pricing](https://api.ormas.ai/v1/public/pricing.json) alongside it.
+A `paid` receipt on `api.ormas.ai` today reflects one operator-run validator.
+Independent validator admission and the combined validator service remain
+release work.
 
 This package is normative under
 [`docs/DECISIONS.md`](docs/DECISIONS.md)
@@ -65,7 +74,7 @@ or SN76.
   the exact result, then signs accept/reject. It ships as the installed
   `ormas-validator` command. The bounded-packet (public-profile) path waits for the frozen validator
   policy, including operator-miner work. V1 requires separate owners; the explicit
-  v2 alpha permits our validator to check our miner and discloses operator control.
+  v2/v3 operator-run modes permit our validator to check our miner and disclose operator control.
   See [supported public tasks](docs/PUBLIC_TASKS.md) for protocol, qualification
   and rollout limits. Installing this SDK does not establish live qualification.
 
@@ -73,6 +82,11 @@ or SN76.
 
 Re-clone or `pip install --upgrade` from the repo; the repository history was reset on 2026-10-21.
 Preserve local changes before replacing an existing clone.
+
+Use SDK `v0.0.5` or later. Re-run the installer to upgrade, then re-register and
+run doctor. Standard Graded miners must also complete the exact Graded
+catalog/profile qualification and tenant-admission steps in
+[Install and connect](docs/INSTALL.md#re-register-and-verify-standard-graded-readiness).
 
 Install, log in, register, then check your host. Replace `your-miner-name` with
 your public miner name and advertise only capabilities your miner supports:
@@ -113,7 +127,9 @@ line on stderr tells you whether it was enqueued or which cells are missing). Re
 For a source checkout, use `python neurons/miner.py --gateway https://api.ormas.ai
 --token-env ORMAS_MINER_TOKEN` followed by the same run flags above.
 See [Install and connect](docs/INSTALL.md) for credentials and qualification.
-For the Protected service level, use [Run a Protected miner on your own confidential VM](docs/PROTECTED.md).
+For Protected Early Access status, read the
+[deferred outside-miner engineering reference](docs/PROTECTED.md). Outside miners
+should wait for the announced Protected opening before renting hardware.
 
 ## Plugging in your own `solve`
 

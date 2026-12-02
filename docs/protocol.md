@@ -562,11 +562,11 @@ boundaries still apply. This contract records the turn-limit retirement; it does
 not assert that every worker or runtime path has migrated or that a new release
 has deployed it.
 
-### Public execution and acceptance additions (September 23 development candidate)
+### Public execution and acceptance
 
-These additions describe the candidate source contract, not a production rollout.
-The older credential/toolchain route below remains separate. See
-[Public tasks](PUBLIC_TASKS.md) for supported profiles and operator setup.
+These additions describe the live public-profile contract. The older
+credential/toolchain route below remains separate. See [Public tasks](PUBLIC_TASKS.md)
+for supported profiles, current availability and operator setup.
 
 A public `ormas.work-packet.v2` preparation includes:
 
@@ -634,10 +634,13 @@ at atomic claim and when resuming a lease. Alpha configuration is explicit:
 `OUTCOMES_PUBLIC_VALIDATOR_OPERATOR_ID=<qualified operator id>`. The default is
 `independent-v1`; blank/unknown modes or an incomplete owner/quorum configuration
 refuse admission. Existing queued and running jobs retain their original policy.
-The client job response exposes that frozen policy. This is policy-class consent
-through standing asks or per-job offers. The queue envelope omits the exact
-policy; that policy arrives in the claimed draft. Exact pre-offer policy
-negotiation remains planned (see [public task limits](PUBLIC_TASKS.md)).
+The client job response exposes that frozen policy. Members of the admitted
+external cohort receive the standing operator-run-v3 and Graded acceptance terms
+during onboarding and affirm consent before offering. Their standing asks and
+per-job offers operate under those cohort terms. The queue envelope omits the
+exact policy; the job-specific owner and timeout arrive in the claimed draft.
+Exact pre-offer policy negotiation for general third-party bidding remains a
+roadmap item (see [public task limits](PUBLIC_TASKS.md)).
 
 Validator assignments carry an `execution_contract` with exactly `schema_version`,
 `work_packet_sha256`, `execution_environment`, `execution_requirements`,
@@ -709,9 +712,12 @@ than guessing. No journal creates a second queue or settlement receipt.
 
 A lease whose `work_packet` contains `acceptance_level: "graded"` and a
 `graded_contract` delivers to private gateway custody, **not** `/publication` or a
-miner-pushed branch. This SDK support does not enable external Graded admission:
-the gateway still refuses miners outside its admitted operator tenants with
-409 `graded_runner_not_admitted`.
+miner-pushed branch. SDK `v0.0.5+` supports this path for admitted qualified
+external miners on public-repository Standard Graded work. The gateway requires
+exact tenant admission and a current credential-bound qualification on the job's
+frozen Graded catalog and profile. A miner outside the admitted cohort receives
+409 `graded_runner_not_admitted`. Protected Graded remains invite-only Early
+Access on operator-managed AWS Nitro infrastructure.
 
 `POST /api/runner/v1/leases/{task_id}/graded-artifact` uses the same bearer and
 optional device headers as other lease calls, plus `X-Ormas-Runner-Id`,
@@ -983,8 +989,12 @@ commit → `"no_delivery"`/`publish_failed`; any other `verification_state` →
 `"no_delivery"` with a failure class derived from the state (or your own
 `capture.failure_class`, if it's a recognized value for that state).
 
-**Protected settlement guard (PW-6 S6 gateway candidate; not yet released):**
-Enqueue requires a private GitHub repository for `service_level=protected`.
+#### Protected settlement guard (live in invite-only Early Access)
+
+Protected Graded Early Access runs on operator-managed AWS Nitro infrastructure
+with operator-only miner supply. The [outside-miner engineering reference](PROTECTED.md)
+is deferred until a future opening. Enqueue requires a private GitHub repository
+for `service_level=protected`.
 A public GitHub repository receives HTTP 400 `invalid_request_error` with the fixed
 message `protected_requires_private_repository`, before a job is created.
 Protected names the service level; private names GitHub repository visibility.

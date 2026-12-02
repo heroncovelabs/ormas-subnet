@@ -60,12 +60,15 @@ Repository visibility is `public` or `private`; the service level is Standard or
 is a separate envelope field. Offer kinds are `firm` and `limit`.
 
 **Can I run a Protected miner?**
-Yes. Rent an Intel TDX confidential VM on your own Phala Cloud account and run the
-published measured recipe. Email [ops@ormas.ai](mailto:ops@ormas.ai) with your miner
-name and say **Protected** for slot approval. You pay the CVM and provider bills;
-the gateway releases repository credentials after matching hardware attestation.
-Follow [Run a Protected miner on your own confidential VM](PROTECTED.md) for the
-pre-payment hash check, deployment and reserved qualification job.
+Protected Graded Early Access is invite-only and currently runs on
+operator-managed AWS Nitro infrastructure. Outside-miner supply is closed during
+Early Access. Use SDK `v0.0.5+` for Standard Verified onboarding or apply for
+public-repository Standard Graded onboarding; Standard Graded requires exact
+tenant admission and a current Graded catalog/profile qualification. Follow
+[Install and connect](INSTALL.md) for those paths. Wait for the announced
+outside-miner Protected opening before renting hardware. The
+[Protected engineering reference](PROTECTED.md) is deferred design documentation
+for that future opening.
 
 **Who decides whether I'm paid?**
 Bounded-packet (public-profile) jobs and cross-tenant legacy jobs require

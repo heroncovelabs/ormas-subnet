@@ -1,9 +1,16 @@
 # Public tasks and supported environments
 
-This is the September 23 development candidate. Installing it does not activate a
-miner, grant a profile qualification, or change the production gateway. The candidate
-is scoped to bounded changes to public GitHub repositories. Private-code protection
-and confidential-computing guarantees are deferred.
+SDK `v0.0.5+` supports Standard Verified and public-repository Standard Graded
+for qualified external miners admitted by Ormas. Installation, registration and
+polling are separate steps from tenant admission and exact catalog/profile
+qualification. The scoped external-miner opening covers bounded changes to
+public GitHub repositories. Private-repository Standard Graded requires separate
+operator authorization.
+
+Protected Graded is invite-only Early Access on operator-managed AWS Nitro
+infrastructure. Outside-miner Protected onboarding is deferred; see the
+[Protected engineering reference](PROTECTED.md) before considering any hardware
+expenditure.
 
 A client supplies the requested change, allowed files, spending limit and named
 automated check. A miner offers a firm price or a limit for the whole task. The
@@ -14,10 +21,13 @@ execution wrapper. The client does not write or paste a work packet.
 
 ## What the profiles cover
 
-The versioned [support catalog](../ormas_subnet/client_assets/outcomes_support.v1.json)
-is the authority for exact images, versions, limits and status. The website's support
-page is generated from that same catalog. A development profile is not evidence of
-available production capacity.
+For Standard Verified, the versioned
+[support catalog](../ormas_subnet/client_assets/outcomes_support.v1.json) is the
+authority for exact images, versions, limits and status. The website's support page
+is generated from that same catalog. Standard Graded uses its own catalog and the
+exact current qualification in
+[Install and connect](INSTALL.md#re-register-and-verify-standard-graded-readiness).
+A development profile is not evidence of available production capacity.
 
 | Profile | Observable behavior | Frozen dependencies |
 | --- | --- | --- |
@@ -129,7 +139,12 @@ enable them.
 A registration or heartbeat is not a qualification. The gateway must have an
 unexpired proof tied to the miner's credential, exact catalog and profile, and
 independently qualified checkers with available capacity. Current qualifications
-allow one assignment per actor. Onboarding remains by invitation during this pilot.
+allow one assignment per actor. Standard Verified and public-repository Standard
+Graded are available to qualified external miners after exact tenant admission.
+Standard Graded requires a current credential-bound qualification for Graded
+catalog `sha256:2b872a78f6e2c9110e5a757feb1d82c7900e206a3d601580a36c1e522cbf58e8`
+and profile `linux-python-pytest-v1`. Follow the
+[re-registration and doctor flow](INSTALL.md#re-register-and-verify-standard-graded-readiness).
 The miner's per-job model choice and routing remain its own implementation.
 
 The gateway freezes the policy at admission and checker identities at claim.
@@ -147,11 +162,13 @@ on the operator miner): `task:acceptance/operator-run-v2` for v2, or
 `task:acceptance/operator-run-v3` for v3, where checker capacity is an operator-wide slot
 total on the qualification (`ormas.public-acceptance-contract.v3`). `api.ormas.ai` runs
 `operator-run-v3`; a miner advertising only the v2 cell is excluded before bidding. The
-SDK does not opt miners into these terms automatically. Standing asks and per-job offers convey policy-class consent; the
-full per-job owner and timeout arrive in the draft. The queue envelope omits the
-exact acceptance policy. The controlled operator pilot can use its known terms.
-General third-party bidding still needs pre-bid disclosure of that policy before
-claiming that all terms were individually quoted.
+SDK does not opt miners into these terms automatically. Members of the admitted
+external cohort receive the standing operator-run-v3 and Graded acceptance terms
+during onboarding and affirm consent before offering. Their standing asks and
+per-job offers operate under those cohort terms. The full per-job owner and
+timeout arrive in the draft, and the queue envelope omits the exact acceptance
+policy. Exact pre-offer policy negotiation for general third-party bidding remains
+a roadmap item.
 
 ## Repository access, publication and recovery
 
@@ -206,7 +223,8 @@ path the published work is held for recovery, no completion is sent, and every
 later poll re-raises until the hook returns a valid price; only a task without a
 public packet completes as `failed`. See
 [economics.md](economics.md) for an example.
-Chain emissions are planned.
+Chain emissions are live under the published earned-delivery policy. See
+[the miner contract](CONTRACT.md#how-you-are-scored).
 
 Standard/Protected is the Ormas service level. Public/private repository is
 GitHub visibility; each service level has its own requirements.

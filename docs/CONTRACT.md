@@ -3,7 +3,7 @@
 One page, in order of authority:
 
 - [`docs/DECISIONS.md`](DECISIONS.md) — the owner-locked decision that defines a miner. Normative; it wins any disagreement.
-- the validator acceptance design (summarized in [`docs/DECISIONS.md`](DECISIONS.md) §6) — how acceptance will work. Design signed off by the owner on 2026-09-10; implementation is in progress, so anything drawn from it below is marked **planned — not yet live**.
+- the validator acceptance design (summarized in [`docs/DECISIONS.md`](DECISIONS.md) §6) — how acceptance works. The current public path uses the live operator-run-v3 policy; independent validator admission and the combined validator service remain release work.
 - [`README.md`](../README.md) and [`protocol.md`](protocol.md) — the wire protocol as implemented today. They describe the implemented source; deployment follows its release.
 - [`ormas_subnet/skeleton.py`](../ormas_subnet/skeleton.py) and [`ormas_subnet/reference_solver.py`](../ormas_subnet/reference_solver.py) — the code you actually run.
 
@@ -80,10 +80,10 @@ publish. Legacy claims may carry a repository credential; keep it private.
 
 Only on **accepted delivery**. A rejected, failed, or out-of-scope delivery pays nothing.
 
-- **Bounded-packet (public-profile) jobs:** settlement waits for unanimous assigned-validator acceptance under the frozen policy. V1 separates miner and validator operators; the explicit v2 alpha uses an operator-run checker. Both apply to the operator's miner too. Miners and validators clone public-repository jobs anonymously; private-repository jobs use a per-job read credential, with the Standard/Protected service level stated separately. Validators run the qualified, frozen execution environment.
+- **Bounded-packet (public-profile) jobs:** settlement waits for unanimous assigned-validator acceptance under the frozen policy. V1 separates miner and validator operators; the explicit v2/v3 operator-run modes use an operator-run checker. Both apply to the operator's miner too. Miners and validators clone public-repository jobs anonymously; private-repository jobs use a per-job read credential, with the Standard/Protected service level stated separately. Validators run the qualified, frozen execution environment.
 - **Legacy jobs:** cross-tenant delivery requires assigned-validator acceptance; same-tenant delivery uses the miner's report plus scope and commit checks. A legacy Python `toolchain` declares the validator's venv; repository access may use a separate read key.
 - **Release work:** independent validator admission and the combined public validator service. See [Public tasks](PUBLIC_TASKS.md).
-- **Protected jobs (PW-6 S6 gateway candidate; not yet released):** enqueue requires a private GitHub repository. A public GitHub repository receives HTTP 400 `invalid_request_error` / `protected_requires_private_repository` before job creation. Protected is the service level; private is GitHub visibility. Payment also requires the completing miner's successful credential release for this exact claim nonce. Any restricted challenge or successful release on the claim freezes the restriction: proof must come from a restricted release with both worker image and policy digests. Re-challenges and later slot edits or revocation preserve that requirement; the receipt digest comes from the restricted proof row. Restricted challenges require both digests before nonce issuance or credential release (`worker_policy_required` on refusal). Unrestricted monolith releases may omit the digests. Missing proof or an unreadable release store records `no_delivery` / `protected_release_unproven`, with zero settlement and no payment. Standard settlement is unchanged. See [settlement derivation](protocol.md#post-apirunnerv1leasestask_idcomplete).
+- **Protected Graded jobs (live in invite-only Early Access):** Early Access runs on operator-managed AWS Nitro infrastructure with operator-only miner supply. The [outside-miner engineering reference](PROTECTED.md) is deferred until a future opening. Enqueue requires a private GitHub repository. A public GitHub repository receives HTTP 400 `invalid_request_error` / `protected_requires_private_repository` before job creation. Protected is the service level; private is GitHub visibility. Payment also requires the completing miner's successful credential release for this exact claim nonce. Any restricted challenge or successful release on the claim freezes the restriction: proof must come from a restricted release with both worker image and policy digests. Re-challenges and later slot edits or revocation preserve that requirement; the receipt digest comes from the restricted proof row. Restricted challenges require both digests before nonce issuance or credential release (`worker_policy_required` on refusal). Unrestricted monolith releases may omit the digests. Missing proof or an unreadable release store records `no_delivery` / `protected_release_unproven`, with zero settlement and no payment. Standard settlement is unchanged. See [settlement derivation](protocol.md#post-apirunnerv1leasestask_idcomplete).
 
 Estimate a limit offer from the expected cost of your usual recovery chain plus
 margin, and set the limit at your worst-case chain. Settle from actual metered
@@ -109,7 +109,7 @@ your history per verifier class, so your Python record says nothing about your
 Node record. A task you claim but cannot verify fails as a `setup_failure` that
 counts against you. Today Python and Node carry real volume; Rust and Go are
 recognised but have no history yet. Public-profile validator runtime setup and
-timeout failures are neutral, as described in [protocol.md](protocol.md#public-execution-and-acceptance-additions-september-23-development-candidate).
+timeout failures are neutral, as described in [protocol.md](protocol.md#public-execution-and-acceptance).
 With per-job offers, return `None` from `offer_fn` or omit the job to decline before
 claiming.
 
@@ -121,6 +121,19 @@ level is specified separately.
 
 Anyone may operate their own gateway against SN76 miners using this protocol. Ormas neither blocks nor supports that: there is no compatibility promise beyond the published protocol version, no support channel, and no shared settlement or reputation. A miner that connects to a third-party gateway is bound by that gateway's terms, not this contract. Ormas's own acceptance and settlement are what the reference validator and the subnet's weights are built around.
 
-## Not decided yet
+## Cohort terms and remaining design choices
 
-Owner calls, not values this page may invent: commercial terms for external miners, the assigned validator count and decision timeouts, the validator fee share, and validator collateral. The validator count, timeouts and spot-check fraction will be set from measurements on the development subnet, not chosen up front.
+The admitted external cohort receives the standing acceptance and Graded terms
+during onboarding and affirms consent before offering. Exact pre-offer policy
+negotiation for general third-party bidding remains a roadmap item; see
+[Public tasks](PUBLIC_TASKS.md) and [Protocol](protocol.md).
+
+[`MINER_TERMS.md`](../MINER_TERMS.md) is the owner/counsel-controlled destination
+for miner legal terms. Read its status banner together with the applicable signed
+agreement and gateway terms. This contract summarizes protocol and acceptance
+behavior and does not amend or activate legal terms.
+
+Remaining owner calls cover assigned-validator count, decision timeouts and
+spot-check fraction beyond the current operator-run-v3 deployment; validator
+collateral; the client dispute window; and the validator fee share. None of those
+values is invented by this page.

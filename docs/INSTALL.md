@@ -1,20 +1,32 @@
 # Install and connect a miner
 
-For the Protected service level, follow [Run a Protected miner on your own confidential VM](PROTECTED.md).
+Protected Graded Early Access is operator-only. Outside miners should use the
+Standard onboarding below and treat [the Protected engineering reference](PROTECTED.md)
+as deferred until the outside-miner opening.
 
 No token yet? Run the [local quickstart](QUICKSTART_LOCAL.md) first — the whole loop runs offline, with no token and no gateway.
 
 Get the package installed, get a token, run the skeleton with the reference solver, then plug in your own `solve`. What "miner" means here is defined in [`docs/DECISIONS.md`](DECISIONS.md); the commercial and acceptance terms are in [`docs/CONTRACT.md`](CONTRACT.md) (validator acceptance per [`docs/DECISIONS.md`](DECISIONS.md) §6 — the reference validator ships in this package; see [`README.md`](../README.md) "Release gaps" for release status); the wire contract is [`docs/protocol.md`](protocol.md); the code below comes from [`ormas_subnet/skeleton.py`](../ormas_subnet/skeleton.py) and [`ormas_subnet/reference_solver.py`](../ormas_subnet/reference_solver.py).
 
-For the September 23 development candidate, read [Public tasks](PUBLIC_TASKS.md)
-first. Bounded-packet (public-profile) jobs publish through the gateway, which holds
-the saved GitHub write access. Public-repository jobs clone anonymously;
-private-repository jobs use a per-job read credential for both miners and validators.
-All required task cells and exact environment qualifications must match, and every
-miner—including the operator—requires acceptance under the frozen policy. V1
-separates miner and validator operators; the explicit v2 alpha uses an operator-run
-checker. The credential and bind instructions below cover the legacy route.
-Installing this candidate does not activate it in production.
+SDK `v0.0.5` is the minimum release for current Standard Verified and Standard
+Graded onboarding. Standard Verified and public-repository Standard Graded are
+available to qualified external miners admitted by Ormas. Protected Graded is
+invite-only Early Access on operator-managed AWS Nitro infrastructure.
+
+Read [Public tasks](PUBLIC_TASKS.md) for the scoped opening and standing cohort
+terms. Bounded-packet (public-profile) jobs publish through the gateway, which
+holds the saved GitHub write access. Public-repository jobs clone anonymously;
+private-repository jobs use a per-job read credential for both miners and
+validators on the Verified path. All required task cells and exact environment
+qualifications must match, and every miner—including the operator—requires
+acceptance under the frozen policy. V1 separates miner and validator operators;
+`api.ormas.ai` currently runs the operator-run-v3 policy. The credential and bind
+instructions below cover the legacy route.
+
+Installing the SDK, registering a miner and polling the gateway are distinct from
+Graded tenant admission. An admitted Standard Graded miner also needs a current
+credential-bound qualification for the exact Graded catalog and profile documented
+below.
 
 ## Prerequisites
 
@@ -35,6 +47,13 @@ Installing this candidate does not activate it in production.
 
 ```bash
 curl -fsSL https://ormas.ai/install.sh | bash
+```
+
+SDK `v0.0.5` is the minimum. Check the installed release with
+`ormas-miner --version`. To install the immutable minimum release explicitly:
+
+```bash
+curl -fsSL https://ormas.ai/install.sh | ORMAS_MINER_REF=v0.0.5 bash
 ```
 
 The installer creates `~/.ormas-miner/venv` and links `ormas-miner` into
@@ -114,6 +133,45 @@ An untyped `404` on this lookup warns that an older gateway lacks the route.
 Failed checks return exit code 1; warnings alone do not fail doctor. A missing
 `~/.local/bin` on `PATH` and a missing hotkey are warnings. Account enablement
 and qualification remain separate checks.
+
+## Re-register and verify Standard Graded readiness
+
+After upgrading to SDK `v0.0.5` or later, register again with the same miner
+identity and the cells your host supports. Then run doctor with the assigned id:
+
+```bash
+ormas-miner register --miner-id your-miner-name \
+  --cell task:code --cell task:code/small --cell task:lang/python \
+  --cell task:publication/github-artifact-v1 \
+  --cell task:acceptance/operator-run-v3 --cell task:preflight/deferred-v1
+ormas-miner doctor --runner-id <assigned-id>
+```
+
+Registration lets the gateway reserve the appropriate qualification proof. Keep
+the miner running to complete that proof, and ask the operator to read back both
+your exact tenant admission and your current credential-bound Graded
+qualification. The current external Standard Graded qualification pair is:
+
+- **Catalog:** `sha256:2b872a78f6e2c9110e5a757feb1d82c7900e206a3d601580a36c1e522cbf58e8`
+- **Profile:** `linux-python-pytest-v1`
+
+The qualification must be active, tied to the miner credential used for the
+claim, and matched to the job's frozen catalog and profile. A Verified
+qualification or an older Graded catalog qualification does not satisfy this
+pair. Standard-only miners should advertise only the cells they support; the
+Protected service cell belongs to a separate Protected onboarding path.
+
+Doctor checks host prerequisites, key acceptance and registration. It does not
+prove Graded tenant admission or the exact Graded qualification row. Polling and
+successful authentication likewise leave those gates unchanged. Installing the
+SDK and completing the flow above therefore precede operator confirmation of
+Graded readiness.
+
+Once the exact tenant is admitted and the qualification is current, the miner can
+offer on in-scope public-repository Standard Graded work. Private-repository
+Standard Graded requires separate operator authorization. Protected Graded Early
+Access remains operator-only; outside miners should wait for its announced
+opening before renting hardware.
 
 ## Run
 
