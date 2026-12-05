@@ -6,6 +6,7 @@ No queue, model routing, available-capacity or settlement authority lives here.
 from __future__ import annotations
 
 import base64
+import copy
 import errno
 import hashlib
 import json
@@ -49,6 +50,8 @@ GRADED_PUBLIC_PRIVATE_FIELDS = frozenset({
 # selecting its old catalog digest.  Updating this allowlist requires review of
 # the exact embedded verifier source and coordinated gateway/SDK rollout.
 _ACTIVE_VERIFIER_COMPILERS = frozenset({
+    # 32d29aa74: validate and pin miner-owned rootless Unix DOCKER_HOST endpoints.
+    'b6e9ecff42ddc1beb26aed71fd4c88095f5fd353fe7cf7aece8f76be599ce4f1',
     # card 31: explicit umask 022 in candidate and verify commands
     '4ae28f0ab47f662b52db84a131fb6f69ca12e4efabea9cbcdb3cf19df3a0eb92',
     '5bc3da22728e0e7cd0c7b447194b36f77e273310f1c2ce822e4d1ce07348b4ac',
@@ -80,6 +83,8 @@ _ACTIVE_VERIFIER_COMPILERS = frozenset({
     # 5bc3da… above stays active for frozen 7fed8e1162fc packets. The never-served
     # 917d8eea… draft is superseded by this combined compiler.
     '52f474b5db845e5820a9dc41c4df64603ad0af2f1ff09e493fd42eac2f66e05e',
+    # Unit 1b: Graded plain Node commands; 52f474… stays active for frozen Python catalogs.
+    'cd0f811494e2a45541b53e88595a51c7e3f994736158626449ba50feabfadcc1',
 })
 
 
@@ -87,27 +92,109 @@ def digest(value):
     return 'sha256:' + hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
 
 
-def load_support_catalog(catalog_digest=None, *, graded=False):
+# Catalog JSON is packaged, immutable input. Index every digest on the first
+# read, then keep the canonical objects private to this module. The resource
+# loader identity is part of the cache state because tests install older asset
+# trees by monkeypatching resources.files.
+_SUPPORT_CATALOG_CACHE = {}
+_SUPPORT_CATALOG_RESOURCE_LOADER = None
+_SUPPORT_CATALOG_LOCK = threading.RLock()
+
+
+def _read_support_catalog_cache():
     assets = resources.files(__package__).joinpath('client_assets')
-    name = 'outcomes_support_graded_draft.v1.json' if graded else 'outcomes_support.v1.json'
-    current = json.loads(assets.joinpath(name).read_text())
-    if catalog_digest is None or digest(current) == catalog_digest:
-        return current
-    history = assets.joinpath('outcomes_support_history')
-    if history.is_dir():
-        for path in history.iterdir():
+    verified = json.loads(assets.joinpath('outcomes_support.v1.json').read_text())
+    graded = json.loads(assets.joinpath('outcomes_support_graded_draft.v1.json').read_text())
+    history = []
+    history_root = assets.joinpath('outcomes_support_history')
+    if history_root.is_dir():
+        for path in history_root.iterdir():
             if path.name.endswith('.json'):
-                old = json.loads(path.read_text())
-                if digest(old) == catalog_digest:
-                    return old
-    draft = json.loads(assets.joinpath('outcomes_support_graded_draft.v1.json').read_text())
-    if digest(draft) == catalog_digest:
-        return draft
-    raise ValueError('unsupported_catalog_version')
+                history.append(json.loads(path.read_text()))
+
+    # Digest each asset once. setdefault preserves the old lookup order:
+    # Verified current/history/Graded draft, or Graded current/history.
+    verified_rows = [(verified, digest(verified))]
+    graded_rows = [(graded, digest(graded))]
+    history_rows = [(old, digest(old)) for old in history]
+    cache = {}
+    for graded_lookup, rows in (
+            (False, [*verified_rows, *history_rows, *graded_rows]),
+            (True, [*graded_rows, *history_rows])):
+        for catalog, catalog_digest in rows:
+            cache.setdefault((graded_lookup, catalog_digest), catalog)
+    cache[(False, None)] = verified
+    cache[(True, None)] = graded
+    return cache
+
+
+def _load_packaged_support_catalog(catalog_digest=None, *, graded=False):
+    global _SUPPORT_CATALOG_RESOURCE_LOADER
+    graded = bool(graded)
+    resource_loader = resources.files
+    with _SUPPORT_CATALOG_LOCK:
+        if resource_loader is not _SUPPORT_CATALOG_RESOURCE_LOADER or not _SUPPORT_CATALOG_CACHE:
+            loaded = _read_support_catalog_cache()
+            _SUPPORT_CATALOG_CACHE.clear()
+            _SUPPORT_CATALOG_CACHE.update(loaded)
+            _SUPPORT_CATALOG_RESOURCE_LOADER = resource_loader
+        try:
+            return _SUPPORT_CATALOG_CACHE[(graded, catalog_digest)]
+        except (KeyError, TypeError):
+            raise ValueError('unsupported_catalog_version') from None
+
+
+def _load_support_catalog_cached(catalog_digest=None, *, graded=False):
+    # Internal historical-compiler tests replace the public loader. Honor that
+    # seam without routing the original public wrapper back into this override.
+    if load_support_catalog is not _PACKAGED_PUBLIC_CATALOG_LOADER:
+        return (load_support_catalog(catalog_digest, graded=True) if graded
+                else load_support_catalog(catalog_digest))
+    return _load_packaged_support_catalog(catalog_digest, graded=graded)
+
+
+def load_support_catalog(catalog_digest=None, *, graded=False):
+    cached = _load_packaged_support_catalog(catalog_digest, graded=graded)
+    return copy.deepcopy(cached)
+
+
+_PACKAGED_PUBLIC_CATALOG_LOADER = load_support_catalog
 
 
 def _runtime_source():
     return Path(__file__).with_name('verifier_runtime.py').read_text()
+
+
+def _resolve_graded_compiler_source(compiler_sha256: str) -> str | None:
+    """Return approved compiler bytes from the live module or a verified archive."""
+    if (not isinstance(compiler_sha256, str)
+            or re.fullmatch('[0-9a-f]{64}', compiler_sha256) is None
+            or compiler_sha256 not in _ACTIVE_VERIFIER_COMPILERS):
+        return None
+
+    def verified_source(path):
+        try:
+            source = path.read_text(encoding='utf-8')
+        except (OSError, UnicodeDecodeError):
+            return None
+        return source if hashlib.sha256(source.encode()).hexdigest() == compiler_sha256 else None
+
+    live = verified_source(Path(__file__).with_name('graded_verifier_runtime.py'))
+    if live is not None:
+        return live
+    try:
+        history = resources.files(__package__).joinpath(
+            'client_assets', 'outcomes_support_history')
+        archived_paths = sorted(history.iterdir(), key=lambda path: path.name) if history.is_dir() else []
+    except OSError:
+        return None
+    for path in archived_paths:
+        if re.fullmatch(r'graded_verifier_runtime\.[0-9a-f]{16}\.py', path.name) is None:
+            continue
+        archived = verified_source(path)
+        if archived is not None:
+            return archived
+    return None
 
 
 def _active_compiler(catalog):
@@ -126,7 +213,8 @@ def _frozen_compiler(catalog):
 
 
 def _profile(profile_id, catalog_digest=None, *, graded=False):
-    catalog = load_support_catalog(catalog_digest, graded=True) if graded else load_support_catalog(catalog_digest)
+    catalog = (_load_support_catalog_cached(catalog_digest, graded=True) if graded
+               else _load_support_catalog_cached(catalog_digest))
     profile = next((p for p in catalog['profiles'] if p['profile_id'] == profile_id), None)
     if profile is None or profile['status'] == 'planned':
         raise ValueError('unsupported_execution_profile')
@@ -193,7 +281,7 @@ def _languages(value, profile):
     return list(value)
 
 
-def _command(command, profile, toolchain):
+def _command(command, profile, toolchain, *, graded=False):
     if not isinstance(command, str) or not command or len(command) > 16384:
         raise ValueError('invalid_verify_command')
     argv = shlex.split(command)
@@ -218,20 +306,24 @@ def _command(command, profile, toolchain):
             argv[0] = '/work/.venv/bin/python'
         else:
             raise ValueError('unsupported_profile_command')
-    elif argv[0] not in {'node', 'npm', 'npx'} or toolchain is not None:
+    elif toolchain is not None:
+        raise ValueError('unsupported_profile_command')
+    elif argv[0] not in {'node', 'npm', 'npx'} and not (
+            graded and profile['profile_id'] == 'linux-node-test-v1'
+            and argv[0] in {'vitest', 'tsc'}):
         raise ValueError('unsupported_profile_command')
     if any(token.startswith(('/', '~')) or '..' in token.split('/') for token in argv[1:]):
         raise ValueError('verifier_external_source')
     return argv, env
 
 
-def runtime_config(environment, *, command, timeout_s, toolchain=None):
+def runtime_config(environment, *, command, timeout_s, toolchain=None, _graded=False):
     profile = environment['profile']
     limits = dict(profile['limits'])
     if type(timeout_s) not in (int, float) or not 1 <= timeout_s <= limits['timeout_s'] or int(timeout_s) != timeout_s:
         raise ValueError('unsupported_verification_timeout')
     limits['timeout_s'] = int(timeout_s)
-    argv, env = _command(command, profile, toolchain)
+    argv, env = _command(command, profile, toolchain, graded=_graded)
     return {'schema_version': 'ormas.oci-verifier.v2', 'image': profile['image'], 'platform': profile['platform'],
             'profile_id': profile['profile_id'], 'argv': argv, 'env': env, 'lock_files': environment['lock_files'],
             'acceptance_files': environment['acceptance_files'],
@@ -244,16 +336,49 @@ def runtime_config(environment, *, command, timeout_s, toolchain=None):
 
 def graded_runtime_config(environment, *, command, timeout_s, toolchain=None):
     """Use the catalog-bound Graded mode; preserve legacy/Verified config bytes."""
-    config = runtime_config(environment, command=command, timeout_s=timeout_s, toolchain=toolchain)
-    catalog = load_support_catalog(environment['catalog_digest'])
+    catalog = _load_support_catalog_cached(environment['catalog_digest'])
     graded = catalog.get('acceptance_level') == 'graded'
+    config = runtime_config(
+        environment, command=command, timeout_s=timeout_s, toolchain=toolchain, _graded=graded)
     if not graded:
         return config
-    if config['profile_id'] not in {'linux-python-pytest-v1', 'linux-python-pytest-git-v1'}:
+    profile_id = config['profile_id']
+    if profile_id not in {
+            'linux-python-pytest-v1', 'linux-python-pytest-git-v1', 'linux-node-test-v1'}:
         raise ValueError('graded_plain_command_requires_pytest')
     from .graded_verifier_runtime import RuntimeRefusal, structured_test_argv
     try:
-        argv, _ = structured_test_argv(config, None, '/tmp/ormas-pytest-report.xml')
+        if profile_id == 'linux-node-test-v1' and config['argv'][0] == 'npm':
+            # package.json is projected only during preparation/execution. Its frozen
+            # script is expanded there; here admit only the closed npm test shapes.
+            argv = config['argv']
+            if (argv[:2] not in (['npm', 'test'], ['npm', 'run'])
+                    or (argv[:2] == ['npm', 'run'] and argv[2:3] != ['test'])):
+                raise RuntimeRefusal('unsupported_profile_command')
+            extra = argv[2:] if argv[:2] == ['npm', 'test'] else argv[3:]
+            if extra[:1] == ['--']:
+                extra = extra[1:]
+
+            def safe_path(value):
+                return (bool(value) and not value.startswith(('-', '/', '~'))
+                        and '..' not in value and '\\' not in value
+                        and re.search(r'&&|\|\||[;|&<>`\r\n]|\$\(|\$\{', value) is None)
+
+            index = 0
+            while index < len(extra):
+                argument = extra[index]
+                if argument in {'-p', '--project'}:
+                    if index + 1 >= len(extra) or not safe_path(extra[index + 1]):
+                        raise RuntimeRefusal('unsupported_profile_command')
+                    index += 2
+                    continue
+                if argument not in {'--silent', '--bail', '--run'} and not safe_path(argument):
+                    raise RuntimeRefusal('unsupported_profile_command')
+                index += 1
+        else:
+            report_path = ('/tmp/ormas-node-report.xml' if profile_id == 'linux-node-test-v1'
+                           else '/tmp/ormas-pytest-report.xml')
+            argv, _ = structured_test_argv(config, None, report_path)
     except RuntimeRefusal as exc:
         raise ValueError(str(exc)) from None
     if len(argv) > 128:
@@ -271,23 +396,24 @@ def _service(value):
 
 def graded_compiler_servable(catalog_digest=None):
     """Whether this release can serve the catalog's active Graded compiler."""
-    catalog = (load_support_catalog(catalog_digest) if catalog_digest is not None
-               else load_support_catalog(graded=True))
+    catalog = (_load_support_catalog_cached(catalog_digest) if catalog_digest is not None
+               else _load_support_catalog_cached(graded=True))
     if catalog.get('acceptance_level') != 'graded':
         return True
-    source = Path(__file__).with_name('graded_verifier_runtime.py').read_text()
-    return hashlib.sha256(source.encode()).hexdigest() == _active_compiler(catalog)
+    try:
+        compiler = _active_compiler(catalog)
+    except ValueError:
+        return False
+    return _resolve_graded_compiler_source(compiler) is not None
 
 
 def effective_command(config, *, catalog_digest=None):
     graded = 'candidate_argv' in config
-    source = Path(__file__).with_name('graded_verifier_runtime.py').read_text() if graded else _runtime_source()
-    catalog = load_support_catalog(catalog_digest, graded=True) if graded else load_support_catalog(catalog_digest)
+    catalog = (_load_support_catalog_cached(catalog_digest, graded=True) if graded
+               else _load_support_catalog_cached(catalog_digest))
     compiler = _active_compiler(catalog)
-    servable = (graded_compiler_servable(catalog_digest)
-                if graded and catalog.get('acceptance_level') == 'graded'
-                else hashlib.sha256(source.encode()).hexdigest() == compiler)
-    if not servable:
+    source = _resolve_graded_compiler_source(compiler) if graded else _runtime_source()
+    if source is None or hashlib.sha256(source.encode()).hexdigest() != compiler:
         raise ValueError('compiler_catalog_stale')
     encoded = base64.b64encode(json.dumps(config, sort_keys=True, separators=(',', ':')).encode()).decode()
     return shlex.join(['python3', '-I', '-S', '-c', source, encoded])
@@ -337,7 +463,8 @@ def prepare_environment(selection, *, cwd, command, timeout_s, toolchain=None, g
     root = Path(cwd).resolve()
     locks = {name: _locked_file(root, name) for name in _lock_paths(profile)}
     environment = {'schema_version': 'outcomes.execution-environment.v1', 'catalog_digest': digest(catalog),
-                   'profile': profile, 'lock_files': {name: hashlib.sha256(raw).hexdigest() for name, raw in locks.items()},
+                   'profile': copy.deepcopy(profile),
+                   'lock_files': {name: hashlib.sha256(raw).hexdigest() for name, raw in locks.items()},
                    'acceptance_files': {}}
     if 'repository_access' in selection:
         environment['repository_access'] = dict(selection['repository_access'])
@@ -369,11 +496,21 @@ def prepare_environment(selection, *, cwd, command, timeout_s, toolchain=None, g
         test_argv, kind = test_arguments(config, root, '/tmp/ormas-preflight.xml')
         # The ordinary case needs no new client ceremony: the named test paths
         # become the frozen driver. Support/config files can be named explicitly.
-        offset = {'junit-file': 9, 'node-junit': 3, 'playwright-json': 5}[kind]
-        if profile['profile_id'] == 'linux-node-browser-http-v1':
-            offset += 1
-        selected = [p.split('::')[0] for p in test_argv[offset:]]
+        if kind == 'tsc-noemit':
+            project = test_argv[5:]
+            selected = project[1:2] if project[:1] in (['-p'], ['--project']) else []
+        else:
+            offset = {
+                'junit-file': 9, 'node-junit': 3, 'vitest-junit': 5, 'playwright-json': 5,
+            }[kind]
+            if profile['profile_id'] == 'linux-node-browser-http-v1':
+                offset += 1
+            selected = [p.split('::')[0] for p in test_argv[offset:]]
         paths = selection.get('acceptance_paths', selected)
+        if kind == 'tsc-noemit' and 'acceptance_paths' not in selection and not paths:
+            # Whole-project TypeScript checks have no test selectors. Freeze the
+            # guaranteed manifest rather than inventing a source-file selection.
+            paths = ['package.json']
         if not isinstance(paths, list) or not paths or any(not isinstance(p, str) or not p for p in paths):
             raise ValueError('acceptance_paths_required')
         names = set()
@@ -818,17 +955,25 @@ def validate_public_execution_packet(packet, *, allow_revoked_compiler=False):
         raise ValueError('verifier_compiler_mismatch')
     encoded = base64.b64encode(json.dumps(config, sort_keys=True, separators=(',', ':')).encode()).decode()
     try:
-        source = (Path(__file__).with_name('graded_verifier_runtime.py').read_text()
+        source = (_resolve_graded_compiler_source(compiler)
                   if 'candidate_argv' in config else _runtime_source())
     except (OSError, UnicodeDecodeError):
         source = None
     candidate = (shlex.join(['python3', '-I', '-S', '-c', source, encoded])
                  if source is not None and hashlib.sha256(source.encode()).hexdigest() == compiler else None)
     if candidate != expected_command:
-        arguments = shlex.split(expected_command)
-        if (len(arguments) != 6 or arguments[:4] != ['python3', '-I', '-S', '-c']
-                or hashlib.sha256(arguments[4].encode()).hexdigest() != compiler
-                or arguments[5] != encoded or shlex.join(arguments) != expected_command):
+        prefix = 'python3 -I -S -c '
+        suffix = ' ' + shlex.quote(encoded)
+        if (len(expected_command) < len(prefix) + len(suffix)
+                or not expected_command.startswith(prefix) or not expected_command.endswith(suffix)):
+            raise ValueError('verifier_compiler_mismatch')
+        quoted_source = expected_command[len(prefix):len(expected_command) - len(suffix)]
+        if len(quoted_source) >= 2 and quoted_source[0] == "'" and quoted_source[-1] == "'":
+            candidate_source = quoted_source[1:-1].replace("'\"'\"'", "'")
+        else:
+            candidate_source = quoted_source
+        if (shlex.join(['python3', '-I', '-S', '-c', candidate_source, encoded]) != expected_command
+                or hashlib.sha256(candidate_source.encode()).hexdigest() != compiler):
             raise ValueError('verifier_compiler_mismatch')
     sha = hashlib.sha256(expected_command.encode()).hexdigest()
     # int == float in Python, so packets written as 600.0 (pre-2026-10-09 clients) and 600 both pass.

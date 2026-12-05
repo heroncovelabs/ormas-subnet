@@ -47,6 +47,7 @@ RELAY_ENDPOINTS = {
 _ENGY_MODELS = frozenset({
     "deepseek-v4.1-flash", "deepseek-v4-flash-0731", "qwen3.8-27b",
     "glm-5.3-flash", "glm-5.2", "glm-5.3", "kimi-k3", "kimi-k3.1-pro",
+    "ergo-1.0",
 })
 # Separate ZDR approval identity; only the four authorized/probed ids.
 _ENGY_ZDR_MODELS = frozenset({

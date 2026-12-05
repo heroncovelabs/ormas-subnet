@@ -160,7 +160,7 @@ Register (or re-register) this miner.
 | `platform` | str | Free-form platform label |
 | `capacity` | int | Concurrent task capacity |
 | `health` | object | Must include non-empty `cells: [str, ...]` — the task-type cells this miner serves: `task:code`, `task:code/<small|medium|large>`, `task:lang/<language>` (see INSTALL.md); may include `device_nonce` |
-| `miner_id` | str, optional | Chosen public miner identity. Lowercase, 3–40 chars, `[a-z0-9][a-z0-9-]*`. Globally unique (409 if another runner holds it); the same runner may re-register with its own id. When set, claims, receipts (`worker_id`) and the hotkey identity become `miner:<miner_id>` instead of `miner:<tenant>`. Omit for a byte-identical-to-today body |
+| `miner_id` | str, optional | Chosen public miner identity. Lowercase, 3–40 chars, `[a-z0-9][a-z0-9-]*`. Unique to one mining organization (409 if another organization holds it); the same worker may re-register with its own id, and enabled sibling workers share the organization's id with distinct `runner_id`s. When set, claims, receipts (`worker_id`) and the hotkey identity become `miner:<miner_id>` instead of `miner:<tenant>`. Omit for a byte-identical-to-today body |
 
 **Response**: `{"runner_id": str, "poll_interval_s": int, "lease_ttl_s": int, "heartbeat_s": int, "protocol": "ormas-runner-v1", "miner_id"?: str, "qualification"?: object}`. `miner_id` is echoed only when the runner registered one.
 
@@ -183,6 +183,29 @@ Today's server values: `poll_interval_s=15`, `lease_ttl_s=300`, `heartbeat_s=90`
 `HEARTBEAT_S`). **Treat these as authoritative and read them from the response**
 — do not hardcode them; this package's defaults exist only for use before the
 first registration response arrives.
+
+### Multiple workers behind one UID
+
+A mining organization may run multiple worker processes or hosts under one SN76
+UID after the operator enables `multi_worker_enabled`. Every worker registers
+the same `miner_id` but uses its own assigned `runner_id` on all subsequent
+wire calls. The organization has one verified hotkey, and every worker's
+accepted receipts retain the canonical `worker_id`; their rewards aggregate on
+the same UID. Worker retirement does not itself change that hotkey binding.
+
+`max_concurrent_jobs` limits running and reserved work across the organization,
+and `daily_claim_cap` shares the organization's daily claim allowance across
+all workers. Per-token daily claim caps (default 50 unless overridden) always
+apply. When an organization `daily_claim_cap` is also configured, both caps
+are enforced simultaneously; exceeding either cap returns `429`. Registered
+per-worker `capacity` remains a local limit and cannot expand either
+organization control.
+
+Each job has one org-scoped offer head for anti-stuffing, so sibling
+registrations do not create additional heads. Health is still per worker:
+`runner_id`, `last_seen_at`, alive/stale/retired state and `capacity` remain
+separate even when a sibling is healthy. Protected workers use a distinct
+Protected `miner_slot` and qualification per enclave, never a shared slot.
 
 ### `GET /api/runner/v1/runners/me`
 
@@ -832,8 +855,9 @@ as a `0600` file only for the duration of each git call and removed afterwards. 
 copy or log it; the gateway never re-serves it on list or status routes. A per-job, single-repo,
 read-scoped credential (GitHub App token) is the planned successor.
 
-Daily claims per token are capped (`daily_claim_cap`, default 50 unless the
-token row overrides it); exceeding it returns `429`.
+Daily claims are always capped per token (default 50 unless the token row
+overrides it). When an organization `daily_claim_cap` is also configured, both
+caps are enforced simultaneously; exceeding either cap returns `429`.
 
 ### `POST /api/runner/v1/leases/{task_id}/heartbeat`
 

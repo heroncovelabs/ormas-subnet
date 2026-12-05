@@ -19,6 +19,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -1101,6 +1102,19 @@ def _reject_escaping_workspace_symlinks(
                         )
 
 
+def _kill_verifier_process_group(proc: subprocess.Popen[Any]) -> None:
+    """SIGKILL the verifier child's process group, falling back cleanly if gone."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    except OSError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+
+
 def _run_verify_command(
     verify_command: str, *, cwd: Path, path_prefix: str | None = None,
     evidence_identity=None, raise_setup_errors: bool = False,
@@ -1130,10 +1144,12 @@ def _run_verify_command(
     launched from a real verifier that returned the same numeric exit code.
     ``timeout_s`` is an optional wall-clock bound. ``None`` leaves the
     ``subprocess.run`` call without a ``timeout`` keyword (the legacy path).
-    Any other value is passed through as ``timeout``; ``TimeoutExpired``
-    propagates to the caller instead of becoming an exit code.
-    ``on_launch_error`` receives the caught exception once only when
-    ``subprocess.run`` raises ``OSError``, before the existing error handling.
+    Any other value launches the verifier in its own session
+    (``start_new_session=True``) and on ``TimeoutExpired`` kills the entire
+    process group via ``os.killpg(..., signal.SIGKILL)``, reaps the child, and
+    re-raises ``TimeoutExpired`` instead of returning an exit code.
+    ``on_launch_error`` receives the caught exception once only when process
+    launch raises ``OSError``, before the existing error handling.
     """
     try:
         argv, env_overrides = _split_verify_command(verify_command)
@@ -1238,21 +1254,44 @@ def _run_verify_command(
                     exec_argv = argv
                     exec_env = bound_env
                 # None keeps today's unbounded run: the keyword is omitted, not
-                # passed as timeout=None. A hit propagates TimeoutExpired.
-                try:
-                    if timeout_s is None:
+                # passed as timeout=None. Any other value launches the child in
+                # its own session so TimeoutExpired kills the whole process group.
+                if timeout_s is None:
+                    try:
                         proc = subprocess.run(
                             exec_argv, cwd=str(cwd), env=exec_env, capture_output=True, text=True,
                         )
-                    else:
-                        proc = subprocess.run(
-                            exec_argv, cwd=str(cwd), env=exec_env, capture_output=True, text=True,
-                            timeout=timeout_s,
+                    except OSError as exc:
+                        if on_launch_error is not None:
+                            on_launch_error(exc)
+                        raise
+                    returncode = proc.returncode
+                else:
+                    try:
+                        proc = subprocess.Popen(
+                            exec_argv,
+                            cwd=str(cwd),
+                            env=exec_env,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            start_new_session=True,
                         )
-                except OSError as exc:
-                    if on_launch_error is not None:
-                        on_launch_error(exc)
-                    raise
+                    except OSError as exc:
+                        if on_launch_error is not None:
+                            on_launch_error(exc)
+                        raise
+                    with proc:
+                        try:
+                            proc.communicate(timeout=timeout_s)
+                        except subprocess.TimeoutExpired:
+                            _kill_verifier_process_group(proc)
+                            proc.wait()
+                            raise
+                        except BaseException:
+                            _kill_verifier_process_group(proc)
+                            raise
+                        returncode = proc.returncode
         except ValueError:
             if raise_setup_errors:
                 raise
@@ -1261,7 +1300,7 @@ def _run_verify_command(
             if raise_setup_errors:
                 raise
             return 127
-    return proc.returncode
+    return returncode
 
 
 @dataclass

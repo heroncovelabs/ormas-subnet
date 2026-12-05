@@ -1,6 +1,6 @@
 {
   "schema_version": "outcomes.support-catalog.v1",
-  "revision": "2026-11-12.1",
+  "revision": "2026-12-04.1",
   "repository_visibility": [
     "public",
     "private"
@@ -374,5 +374,5 @@
       }
     }
   ],
-  "verifier_compiler_sha256": "4ae28f0ab47f662b52db84a131fb6f69ca12e4efabea9cbcdb3cf19df3a0eb92"
+  "verifier_compiler_sha256": "b6e9ecff42ddc1beb26aed71fd4c88095f5fd353fe7cf7aece8f76be599ce4f1"
 }

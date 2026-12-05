@@ -279,14 +279,69 @@ request.end(Buffer.from(cfg.body, "base64"));
 '''
 
 _CLEANUP_GUARD = r'''
-import json,os,shutil,subprocess,sys,time
-parent,seconds,scratch,containers,volumes=json.loads(sys.argv[1])
+import json,os,shutil,stat,subprocess,sys,time
+payload=json.loads(sys.argv[1])
+parent,seconds,scratch,containers,volumes=payload[:5]
+docker_pin=payload[5] if len(payload)>5 else None
+
+def _check_pin(pin):
+    parts,uid,pdev,pino,sdev,sino=pin
+    flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|getattr(os,'O_CLOEXEC',0)
+    dfd=None
+    try:
+        dfd=os.open('/',os.O_RDONLY|os.O_DIRECTORY|getattr(os,'O_CLOEXEC',0))
+        for component in parts[:-1]:
+            child=os.open(component,flags,dir_fd=dfd)
+            os.close(dfd)
+            dfd=child
+        info=os.fstat(dfd)
+        if (info.st_dev,info.st_ino)!=(pdev,pino):
+            return False
+        info=os.stat(parts[-1],dir_fd=dfd,follow_symlinks=False)
+        return (stat.S_ISSOCK(info.st_mode) and info.st_uid==uid
+                and (info.st_dev,info.st_ino)==(sdev,sino))
+    except OSError:
+        return False
+    finally:
+        if dfd is not None:
+            try: os.close(dfd)
+            except OSError: pass
+
+pinned_fd=None
+if docker_pin is not None and hasattr(os,'O_PATH'):
+    parts,uid,pdev,pino,sdev,sino=docker_pin
+    dfd=None
+    candidate=None
+    try:
+        if _check_pin(docker_pin):
+            dfd=os.open('/',os.O_RDONLY|os.O_DIRECTORY|getattr(os,'O_CLOEXEC',0))
+            for component in parts[:-1]:
+                child=os.open(component,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|getattr(os,'O_CLOEXEC',0),dir_fd=dfd)
+                os.close(dfd)
+                dfd=child
+            candidate=os.open(parts[-1],os.O_PATH|os.O_NOFOLLOW|getattr(os,'O_CLOEXEC',0),dir_fd=dfd)
+            info=os.fstat(candidate)
+            if (stat.S_ISSOCK(info.st_mode) and info.st_uid==uid
+                    and (info.st_dev,info.st_ino)==(sdev,sino)):
+                pinned_fd=candidate
+                candidate=None
+    except OSError:
+        pass
+    finally:
+        if candidate is not None:
+            try: os.close(candidate)
+            except OSError: pass
+        if dfd is not None:
+            try: os.close(dfd)
+            except OSError: pass
 deadline=time.monotonic()+seconds
 while time.monotonic()<deadline:
     try: os.kill(parent,0)
     except ProcessLookupError: break
     time.sleep(.2)
 for argv in (['docker','rm','-f',*containers],['docker','volume','rm',*volumes]):
+    if docker_pin is not None and not _check_pin(docker_pin):
+        break
     try: subprocess.run(argv,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15)
     except (OSError,subprocess.TimeoutExpired): pass
 if os.path.isdir(scratch):
@@ -294,6 +349,9 @@ if os.path.isdir(scratch):
         try: os.chmod(root,0o700)
         except OSError: pass
     shutil.rmtree(scratch,ignore_errors=True)
+if pinned_fd is not None:
+    try: os.close(pinned_fd)
+    except OSError: pass
 '''
 
 # A candidate call whose process spawn failed (a program the image does not
@@ -1473,6 +1531,161 @@ def _check_rootless_map(raw, host_id):
         raise RuntimeRefusal('rootless_identity_map_mismatch')
 
 
+def _parse_docker_host_parts(raw):
+    if (not isinstance(raw, str) or not raw or raw != raw.strip()
+            or "\x00" in raw or "\n" in raw or "\r" in raw
+            or not raw.startswith("unix://")):
+        raise RuntimeRefusal("unsupported_runtime_environment")
+    socket_path = raw[len("unix://"):]
+    if not socket_path.startswith("/") or socket_path.endswith("/"):
+        raise RuntimeRefusal("unsupported_runtime_environment")
+    parts = tuple(socket_path.split("/")[1:])
+    if not parts or any(component in ("", ".", "..") for component in parts):
+        raise RuntimeRefusal("unsupported_runtime_environment")
+    return parts
+
+
+def _open_parent_nofollow(parent_parts, *, forbidden_identity=None):
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
+    dir_fd = None
+    try:
+        dir_fd = os.open("/", flags)
+        if forbidden_identity is not None:
+            st = os.fstat(dir_fd)
+            if (st.st_dev, st.st_ino) == forbidden_identity:
+                raise RuntimeRefusal("unsupported_runtime_environment")
+        for component in parent_parts:
+            child = os.open(component, flags | os.O_NOFOLLOW, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = child
+            if forbidden_identity is not None:
+                st = os.fstat(dir_fd)
+                if (st.st_dev, st.st_ino) == forbidden_identity:
+                    raise RuntimeRefusal("unsupported_runtime_environment")
+        return dir_fd
+    except OSError:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+        raise RuntimeRefusal("unsupported_runtime_environment") from None
+    except Exception:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+        raise
+
+
+class _PinnedDockerHost:
+    def __init__(self, value, parts, uid, parent_fd, socket_fd, parent_identity, socket_identity):
+        self.value = value
+        self.parts = parts
+        self.uid = uid
+        self._parent_fd = parent_fd
+        self._socket_fd = socket_fd
+        self._parent_identity = parent_identity
+        self._socket_identity = socket_identity
+
+    @classmethod
+    def from_env(cls, env, *, uid, source):
+        if "DOCKER_HOST" not in env:
+            return None
+        parts = _parse_docker_host_parts(env["DOCKER_HOST"])
+        canonical = Path("/" + "/".join(parts))
+        if canonical == source or canonical.is_relative_to(source):
+            raise RuntimeRefusal("unsupported_runtime_environment")
+        try:
+            source_st = os.stat(source)
+        except OSError:
+            raise RuntimeRefusal("unsupported_runtime_environment") from None
+        source_identity = (source_st.st_dev, source_st.st_ino)
+        parent_fd = _open_parent_nofollow(parts[:-1], forbidden_identity=source_identity)
+        socket_fd = None
+        try:
+            parent_st = os.fstat(parent_fd)
+            name = parts[-1]
+            if hasattr(os, "O_PATH"):
+                socket_fd = os.open(name, os.O_PATH | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                                    dir_fd=parent_fd)
+                sock_st = os.fstat(socket_fd)
+            else:
+                socket_fd = None
+                sock_st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            if not stat.S_ISSOCK(sock_st.st_mode) or sock_st.st_uid != uid:
+                raise RuntimeRefusal("unsupported_runtime_environment")
+            return cls("unix://" + str(canonical), parts, uid, parent_fd, socket_fd,
+                       (parent_st.st_dev, parent_st.st_ino),
+                       (sock_st.st_dev, sock_st.st_ino))
+        except OSError:
+            if socket_fd is not None:
+                try:
+                    os.close(socket_fd)
+                except OSError:
+                    pass
+            try:
+                os.close(parent_fd)
+            except OSError:
+                pass
+            raise RuntimeRefusal("unsupported_runtime_environment") from None
+        except Exception:
+            if socket_fd is not None:
+                try:
+                    os.close(socket_fd)
+                except OSError:
+                    pass
+            try:
+                os.close(parent_fd)
+            except OSError:
+                pass
+            raise
+
+    def verify(self):
+        if self._parent_fd is None:
+            raise RuntimeRefusal("unsupported_runtime_environment")
+        current_parent_fd = _open_parent_nofollow(self.parts[:-1])
+        try:
+            try:
+                cur_parent_st = os.fstat(current_parent_fd)
+                pinned_parent_st = os.fstat(self._parent_fd)
+                if ((cur_parent_st.st_dev, cur_parent_st.st_ino) != self._parent_identity
+                        or (pinned_parent_st.st_dev, pinned_parent_st.st_ino) != self._parent_identity):
+                    raise RuntimeRefusal("unsupported_runtime_environment")
+                cur_sock_st = os.stat(self.parts[-1], dir_fd=current_parent_fd, follow_symlinks=False)
+                if (not stat.S_ISSOCK(cur_sock_st.st_mode) or cur_sock_st.st_uid != self.uid
+                        or (cur_sock_st.st_dev, cur_sock_st.st_ino) != self._socket_identity):
+                    raise RuntimeRefusal("unsupported_runtime_environment")
+                if self._socket_fd is not None:
+                    pinned_sock_st = os.fstat(self._socket_fd)
+                    if (not stat.S_ISSOCK(pinned_sock_st.st_mode)
+                            or pinned_sock_st.st_uid != self.uid
+                            or (pinned_sock_st.st_dev, pinned_sock_st.st_ino) != self._socket_identity):
+                        raise RuntimeRefusal("unsupported_runtime_environment")
+            except OSError:
+                raise RuntimeRefusal("unsupported_runtime_environment") from None
+        finally:
+            try:
+                os.close(current_parent_fd)
+            except OSError:
+                raise RuntimeRefusal("unsupported_runtime_environment") from None
+
+    def guard_pin(self):
+        return [list(self.parts), self.uid, self._parent_identity[0], self._parent_identity[1],
+                self._socket_identity[0], self._socket_identity[1]]
+
+    def close(self):
+        for name in ("_socket_fd", "_parent_fd"):
+            fd = getattr(self, name)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                setattr(self, name, None)
+
+
 def run_verifier(cfg, *, cwd=None):
     _validate_config(cfg)
     source = Path(cwd or os.getcwd()).resolve()
@@ -1480,236 +1693,272 @@ def run_verifier(cfg, *, cwd=None):
     cap = cfg["limits"]["output_bytes"]
     host_env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(Path.home()),
                 "LANG": "C.UTF-8", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-    for exe in ("docker", "git"):
-        path = shutil.which(exe, path=host_env["PATH"])
-        if path is None or Path(path).resolve().is_relative_to(source):
-            raise RuntimeRefusal("runtime_executable_unavailable")
     uid, gid = os.getuid(), os.getgid()
     if uid == 0:
         raise RuntimeRefusal("runtime_nonroot_required")
-    token = "ormas-verify-" + uuid.uuid4().hex
-    verifier, installer, volume = token + "-check", token + "-install", token + "-data"
-    candidate_container, driver_volume = token + '-candidate', token + '-driver'
-    temporary_root = Path(tempfile.gettempdir()).resolve()
-    if temporary_root == source or source in temporary_root.parents:
-        raise RuntimeRefusal("scratch_root_inside_candidate")
-    scratch = Path(tempfile.mkdtemp(prefix="ormas-oci-", dir=temporary_root))
-    candidate = scratch / "candidate"
-    candidate.mkdir()
-    old_handlers = {}
-    bridge = None
-    service = None
-    # This small, credential-free cleanup process survives a SIGKILL of the
-    # verifier. It has only this invocation's exact container/volume/temp names.
-    guard = subprocess.Popen([sys.executable, '-I', '-S', '-c', _CLEANUP_GUARD,
-                              json.dumps([os.getpid(), cfg['limits']['timeout_s'] + 40, str(scratch),
-                                          [installer, verifier, candidate_container], [volume, driver_volume]])],
-                             cwd='/', env=host_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
-
-    def cancel(signum, frame):
-        raise RuntimeRefusal("verification_cancelled")
-
-    def command(argv, *, required=True, limit=cap):
-        code, output = _bounded(argv, cwd=scratch, deadline=deadline, cap=limit, env=host_env)
-        if required and code:
-            raise RuntimeRefusal("runtime_setup_failed")
-        return code, output
-
+    pinned_docker_host = _PinnedDockerHost.from_env(os.environ, uid=uid, source=source)
+    if pinned_docker_host is not None:
+        host_env["DOCKER_HOST"] = pinned_docker_host.value
     try:
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            old_handlers[sig] = signal.signal(sig, cancel)
-        _snapshot(source, candidate, cfg, deadline, host_env)
-        driver = scratch / 'driver'
-        driver.mkdir()
-        acceptance_projection(candidate, driver, cfg)
-        artifacts = scratch / 'artifacts'
-        artifacts.mkdir()
-        report_path = '/tmp/' + uuid.uuid4().hex + '.xml'
-        test_argv, report_kind = structured_test_argv(cfg, driver, report_path)
-        fetch_dependencies(cfg, candidate, artifacts, deadline, (source, scratch))
-        code, info = command(["docker", "info", "--format", "{{json .}}"], required=False)
+        for exe in ("docker", "git"):
+            path = shutil.which(exe, path=host_env["PATH"])
+            if path is None or Path(path).resolve().is_relative_to(source):
+                raise RuntimeRefusal("runtime_executable_unavailable")
+        token = "ormas-verify-" + uuid.uuid4().hex
+        verifier, installer, volume = token + "-check", token + "-install", token + "-data"
+        candidate_container, driver_volume = token + '-candidate', token + '-driver'
+        temporary_root = Path(tempfile.gettempdir()).resolve()
+        if temporary_root == source or source in temporary_root.parents:
+            raise RuntimeRefusal("scratch_root_inside_candidate")
+        scratch = Path(tempfile.mkdtemp(prefix="ormas-oci-", dir=temporary_root))
+        candidate = scratch / "candidate"
+        candidate.mkdir()
+        old_handlers = {}
+        bridge = None
+        service = None
+        guard = None
+        cleanup_refusal = None
+        had_error = True
+        guard_payload = [os.getpid(), cfg['limits']['timeout_s'] + 40, str(scratch),
+                         [installer, verifier, candidate_container], [volume, driver_volume]]
+
+        def cancel(signum, frame):
+            raise RuntimeRefusal("verification_cancelled")
+
+        def verify_docker_host():
+            if pinned_docker_host is not None:
+                pinned_docker_host.verify()
+
+        def command(argv, *, required=True, limit=cap):
+            verify_docker_host()
+            code, output = _bounded(argv, cwd=scratch, deadline=deadline, cap=limit, env=host_env)
+            if required and code:
+                raise RuntimeRefusal("runtime_setup_failed")
+            return code, output
+
         try:
-            runtime_info = json.loads(info)
-        except (ValueError, UnicodeError):
-            raise RuntimeRefusal("runtime_platform_unavailable") from None
-        if (code or not isinstance(runtime_info, dict) or runtime_info.get('OSType') != 'linux'
-                or runtime_info.get('Architecture') not in ('x86_64', 'amd64')):
-            raise RuntimeRefusal("runtime_platform_unavailable")
-        rootless = bool({'rootless', 'name=rootless'}.intersection(runtime_info.get('SecurityOptions') or []))
-        # Guest group 0 maps to the checker's ordinary host group in rootless
-        # Docker. Only projection readers need it. Candidate processes retain
-        # their nonzero UID and original group, distinct from the keeper/probe.
-        reader_gid = 0 if rootless else gid
-        code, _ = command(["docker", "image", "inspect", cfg["image"]], required=False)
-        if code:
-            command(["docker", "pull", "--platform", cfg["platform"], cfg["image"]])
-        # Reap only expired volumes from this primitive. Docker refuses a volume
-        # still in use, so concurrent current executions cannot lose their data.
-        _, old_volumes = command(["docker", "volume", "ls", "-q", "--filter", "label=ormas.verifier=v1"])
-        for old_volume in old_volumes.decode().splitlines():
-            code, metadata = command(["docker", "volume", "inspect", old_volume], required=False)
-            # Another verifier can remove its finished volume after the list.
-            # Reaping is opportunistic; never delete an uninspected volume.
-            if code:
-                continue
-            expiry = json.loads(metadata)[0].get("Labels", {}).get("ormas.expires", "")
-            if expiry.isdigit() and int(expiry) < int(time.time()):
-                command(["docker", "volume", "rm", old_volume], required=False)
-        for name in (volume, driver_volume):
-            command(["docker", "volume", "create", "--driver", "local", "--label", "ormas.verifier=v1",
-                     "--label", f"ormas.expires={int(time.time()) + cfg['limits']['timeout_s'] + 60}",
-                     "--opt", "type=tmpfs", "--opt", "device=tmpfs", "--opt",
-                     f"o=size={max(1, min(cfg['limits']['disk_mib'] // 4, cfg['limits']['memory_mib'] // 4))}m,uid={uid},gid={gid},mode=0700", name])
-        common = ["docker", "run", "--rm", "--pull", "never", "--platform", cfg["platform"],
-                  "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
-                  "--tmpfs", "/tmp:rw,exec,size=256m", "--memory", f"{max(1, cfg['limits']['memory_mib'] // 4)}m",
-                  "--cpus", str(cfg["limits"]["cpus"] / 2), "--pids-limit", "128", "--shm-size", "128m",
-                  "-w", "/work", "-e", "HOME=/tmp", "-e", "CI=1", "-e", "PYTHONDONTWRITEBYTECODE=1",
-                  "-e", "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1"]
-        for key, value in sorted(cfg["env"].items()):
-            common += ["-e", key + "=" + value]
-        if cfg['profile_id'] in {'linux-python-pytest-v1', 'linux-python-pytest-git-v1'}:
-            common += ['-e', 'PATH=/work/.venv/bin:/usr/local/bin:/usr/bin:/bin']
-        bridge_root = scratch / 'bridge'
-        bridge_root.mkdir(mode=0o700)
-        helpers = scratch / 'helpers'
-        helpers.mkdir()
-        (helpers / 'ormas_acceptance.py').write_text(PYTHON_ACCEPTANCE_HELPER)
-        (helpers / 'ormas_acceptance.js').write_text(NODE_HTTP_HELPER if 'service' in cfg else NODE_ACCEPTANCE_HELPER)
-        def observe(argv, call_deadline, call_cap):
-            # CLI options end at the fixed container id. Client argv never reaches
-            # the host shell or controls Docker options/container selection.
-            return _bounded(['docker', 'exec', '--user', f'{uid}:{gid}', candidate_container, *UMASK_ARGV,
-                             '/usr/bin/timeout', '--signal=KILL', str(max(1, int(call_deadline - time.monotonic())))] + argv,
-                            cwd=scratch, deadline=call_deadline, cap=call_cap, env=host_env)
-        bridge = CandidateBridge(bridge_root / 'socket', observe, deadline=deadline, cap=cap)
-        bridge.start()
-        for name, data_volume, projection in ((candidate_container, volume, candidate), (verifier, driver_volume, driver)):
-            options = common + ['--mount', f'type=volume,source={data_volume},target=/work,volume-nocopy']
-            driver_options = []
-            if name == verifier:
-                driver_options = ['--mount', f'type=bind,source={bridge_root},target=/ormas/bridge,readonly',
-                                  '--mount', f'type=bind,source={helpers},target=/ormas/helpers,readonly',
-                                  '-e', 'PYTHONPATH=/ormas/helpers', '-e', 'NODE_PATH=/ormas/helpers',
-                                  '-e', 'PYTEST_DISABLE_PLUGIN_AUTOLOAD=1']
-            # Keep each tmpfs mounted across install/test phases, with no network.
-            command(options + driver_options + ['--name', name, '--network', 'none', '--detach',
-                                                '--user', '0:0', '--entrypoint', '/bin/sleep',
-                                                '--label', 'ormas.verifier=v2',
-                                                '--label', f'ormas.parentpid={os.getpid()}',
-                                                '--label', f'ormas.expires={int(time.time()) + cfg["limits"]["timeout_s"] + 10}',
-                                                cfg['image'], str(cfg['limits']['timeout_s'] + 10)])
-            if rootless and name == candidate_container:
-                # Prove the selected daemon's actual namespace mapping before
-                # granting group access or running anything from the checkout.
-                for kind, host_id in (('uid', uid), ('gid', gid)):
-                    _, mapping = command(['docker', 'exec', '--user', f'{uid}:{gid}', name,
-                                          '/bin/cat', f'/proc/self/{kind}_map'], limit=4096)
-                    _check_rootless_map(mapping, host_id)
-                for projection_root in (candidate, driver, artifacts, helpers):
-                    _share_rootless_projection(projection_root)
-                os.chown(bridge_root, -1, gid)
-                os.chown(bridge_root / 'socket', -1, gid)
-                bridge_root.chmod(0o710)
-                (bridge_root / 'socket').chmod(0o660)
-            command(options + ['--name', installer, '--network', 'none', '--user', f'{uid}:{reader_gid}', '--mount',
-                               f'type=bind,source={projection},target=/source,readonly', cfg['image'], *UMASK_ARGV,
-                               'cp', '-a', '/source/.', '/work/'])
-            if cfg['install_argv']:
-                command(options + ['--name', installer, '--network', 'none', '--user', f'{uid}:{reader_gid}', '--mount',
-                                   f'type=bind,source={artifacts},target=/artifacts,readonly', cfg['image'], *UMASK_ARGV,
-                                   '/usr/bin/timeout', '--signal=KILL', str(max(1, int(deadline - time.monotonic())))]
-                        + cfg['install_argv'])
-        if 'service' in cfg:
-            frozen = cfg['service']
-            # Both containers remain network=none. Only this fixed, distinct-UID
-            # core probe can observe the app's loopback, through a direct pipe.
-            probe_uid = 65534 if uid != 65534 else 65533
-            def http_observe(request, call_deadline, call_cap):
-                service.check()
-                spec = {**request, 'body': base64.b64encode(request['body']).decode(),
-                        'port': frozen['port'], 'cap': call_cap,
-                        'timeout_ms': max(1, int((call_deadline - time.monotonic()) * 1000) - 250)}
-                argument = base64.b64encode(json.dumps(spec, separators=(',', ':')).encode()).decode()
-                code, raw = _bounded(
-                    ['docker', 'exec', '--user', f'{probe_uid}:{probe_uid}', '--workdir', '/',
-                     '-e', 'NODE_OPTIONS=', '-e', 'NODE_PATH=', candidate_container, *UMASK_ARGV,
-                     '/usr/bin/node', '-e', NODE_HTTP_PROBE, argument],
-                    cwd=scratch, env=host_env, deadline=call_deadline,
-                    cap=min(1500000, call_cap * 2 + 32768))
-                if code:
-                    raise RuntimeRefusal('candidate_http_probe_failed')
-                try:
-                    observed = json.loads(raw)
-                    if isinstance(observed, dict) and isinstance(observed.get('error'), str):
-                        raise RuntimeRefusal(observed['error'])
-                    observed['body'] = base64.b64decode(observed['body'], validate=True)
-                    _http_response(observed, call_cap)
-                    return observed
-                except (ValueError, TypeError, KeyError):
-                    raise RuntimeRefusal('candidate_http_response_invalid') from None
-            service = CandidateService(
-                ['docker', 'exec', '--user', f'{uid}:{gid}', '--workdir', '/work',
-                 '-e', 'PORT=' + str(frozen['port']), '-e', 'NODE_OPTIONS=', '-e', 'NODE_PATH=',
-                 candidate_container, *UMASK_ARGV, '/usr/bin/node', *frozen['argv'][1:]],
-                cwd=scratch, env=host_env, deadline=deadline)
-            startup_deadline = min(deadline, time.monotonic() + 20)
-            while True:
-                service.check()
-                try:
-                    http_observe({'method': 'GET', 'path': '/', 'headers': {}, 'body': b''},
-                                 min(startup_deadline, time.monotonic() + 2), cap)
-                    break
-                except RuntimeRefusal as exc:
-                    if str(exc) != 'candidate_http_connection_refused' or time.monotonic() >= startup_deadline:
-                        raise
-                    time.sleep(.1)
-            bridge.http_execute = http_observe
-        code, output = command(["docker", "exec", '--user', f'{uid}:{reader_gid}', verifier, *UMASK_ARGV] + test_argv, required=False)
-        # Drain any observation already accepted by the host before deciding.
-        # A late transport/refusal result must not be hidden by a test report.
-        bridge.close()
-        sys.stdout.buffer.write(output)
-        sys.stdout.buffer.flush()
-        report = output
-        if report_kind == 'junit-file':
-            report_code, report = command(['docker', 'exec', verifier, *UMASK_ARGV, 'cat', report_path], required=False)
-            if report_code:
-                raise RuntimeRefusal('structured_test_report_missing')
-        outcome = structured_result(report_kind, report)
-        if bridge.error or not bridge.calls:
-            raise RuntimeRefusal(bridge.error or 'external_candidate_observation_required')
-        if outcome == 'assertion' and bridge.spawn_failure:
-            # The red came from a program the candidate could not start, not
-            # from the behaviour under test; on the base this refuses before
-            # any miner spend.
-            raise RuntimeRefusal('candidate_subprocess_unavailable')
-        if service is not None:
-            service.check()
-            if not bridge.http_observations:
-                raise RuntimeRefusal('external_http_observation_required')
-        if (code, outcome) not in {(0, 'pass'), (1, 'assertion')}:
-            raise RuntimeRefusal('verifier_did_not_complete_assertions')
-        return 86 if outcome == 'assertion' else 0
-    finally:
-        # Cleanup has its own small deadline even after the test exhausts its budget.
-        for argv in (["docker", "rm", "-f", installer, verifier, candidate_container], ["docker", "volume", "rm", volume, driver_volume]):
+            verify_docker_host()
+            if pinned_docker_host is not None:
+                guard_payload.append(pinned_docker_host.guard_pin())
+            # This small, credential-free cleanup process survives a SIGKILL of the
+            # verifier. It has only this invocation's exact container/volume/temp names.
+            guard = subprocess.Popen([sys.executable, '-I', '-S', '-c', _CLEANUP_GUARD,
+                                      json.dumps(guard_payload)],
+                                     cwd='/', env=host_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                old_handlers[sig] = signal.signal(sig, cancel)
+            _snapshot(source, candidate, cfg, deadline, host_env)
+            driver = scratch / 'driver'
+            driver.mkdir()
+            acceptance_projection(candidate, driver, cfg)
+            artifacts = scratch / 'artifacts'
+            artifacts.mkdir()
+            report_path = '/tmp/' + uuid.uuid4().hex + '.xml'
+            test_argv, report_kind = structured_test_argv(cfg, driver, report_path)
+            fetch_dependencies(cfg, candidate, artifacts, deadline, (source, scratch))
+            code, info = command(["docker", "info", "--format", "{{json .}}"], required=False)
             try:
-                subprocess.run(argv, env=host_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        if bridge is not None:
+                runtime_info = json.loads(info)
+            except (ValueError, UnicodeError):
+                raise RuntimeRefusal("runtime_platform_unavailable") from None
+            if (code or not isinstance(runtime_info, dict) or runtime_info.get('OSType') != 'linux'
+                    or runtime_info.get('Architecture') not in ('x86_64', 'amd64')):
+                raise RuntimeRefusal("runtime_platform_unavailable")
+            rootless = bool({'rootless', 'name=rootless'}.intersection(runtime_info.get('SecurityOptions') or []))
+            # Guest group 0 maps to the checker's ordinary host group in rootless
+            # Docker. Only projection readers need it. Candidate processes retain
+            # their nonzero UID and original group, distinct from the keeper/probe.
+            reader_gid = 0 if rootless else gid
+            code, _ = command(["docker", "image", "inspect", cfg["image"]], required=False)
+            if code:
+                command(["docker", "pull", "--platform", cfg["platform"], cfg["image"]])
+            # Reap only expired volumes from this primitive. Docker refuses a volume
+            # still in use, so concurrent current executions cannot lose their data.
+            _, old_volumes = command(["docker", "volume", "ls", "-q", "--filter", "label=ormas.verifier=v1"])
+            for old_volume in old_volumes.decode().splitlines():
+                code, metadata = command(["docker", "volume", "inspect", old_volume], required=False)
+                # Another verifier can remove its finished volume after the list.
+                # Reaping is opportunistic; never delete an uninspected volume.
+                if code:
+                    continue
+                expiry = json.loads(metadata)[0].get("Labels", {}).get("ormas.expires", "")
+                if expiry.isdigit() and int(expiry) < int(time.time()):
+                    command(["docker", "volume", "rm", old_volume], required=False)
+            for name in (volume, driver_volume):
+                command(["docker", "volume", "create", "--driver", "local", "--label", "ormas.verifier=v1",
+                         "--label", f"ormas.expires={int(time.time()) + cfg['limits']['timeout_s'] + 60}",
+                         "--opt", "type=tmpfs", "--opt", "device=tmpfs", "--opt",
+                         f"o=size={max(1, min(cfg['limits']['disk_mib'] // 4, cfg['limits']['memory_mib'] // 4))}m,uid={uid},gid={gid},mode=0700", name])
+            common = ["docker", "run", "--rm", "--pull", "never", "--platform", cfg["platform"],
+                      "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
+                      "--tmpfs", "/tmp:rw,exec,size=256m", "--memory", f"{max(1, cfg['limits']['memory_mib'] // 4)}m",
+                      "--cpus", str(cfg["limits"]["cpus"] / 2), "--pids-limit", "128", "--shm-size", "128m",
+                      "-w", "/work", "-e", "HOME=/tmp", "-e", "CI=1", "-e", "PYTHONDONTWRITEBYTECODE=1",
+                      "-e", "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1"]
+            for key, value in sorted(cfg["env"].items()):
+                common += ["-e", key + "=" + value]
+            if cfg['profile_id'] in {'linux-python-pytest-v1', 'linux-python-pytest-git-v1'}:
+                common += ['-e', 'PATH=/work/.venv/bin:/usr/local/bin:/usr/bin:/bin']
+            bridge_root = scratch / 'bridge'
+            bridge_root.mkdir(mode=0o700)
+            helpers = scratch / 'helpers'
+            helpers.mkdir()
+            (helpers / 'ormas_acceptance.py').write_text(PYTHON_ACCEPTANCE_HELPER)
+            (helpers / 'ormas_acceptance.js').write_text(NODE_HTTP_HELPER if 'service' in cfg else NODE_ACCEPTANCE_HELPER)
+
+            def observe(argv, call_deadline, call_cap):
+                # CLI options end at the fixed container id. Client argv never reaches
+                # the host shell or controls Docker options/container selection.
+                verify_docker_host()
+                return _bounded(['docker', 'exec', '--user', f'{uid}:{gid}', candidate_container, *UMASK_ARGV,
+                                 '/usr/bin/timeout', '--signal=KILL', str(max(1, int(call_deadline - time.monotonic())))] + argv,
+                                cwd=scratch, deadline=call_deadline, cap=call_cap, env=host_env)
+            bridge = CandidateBridge(bridge_root / 'socket', observe, deadline=deadline, cap=cap)
+            bridge.start()
+            for name, data_volume, projection in ((candidate_container, volume, candidate), (verifier, driver_volume, driver)):
+                options = common + ['--mount', f'type=volume,source={data_volume},target=/work,volume-nocopy']
+                driver_options = []
+                if name == verifier:
+                    driver_options = ['--mount', f'type=bind,source={bridge_root},target=/ormas/bridge,readonly',
+                                      '--mount', f'type=bind,source={helpers},target=/ormas/helpers,readonly',
+                                      '-e', 'PYTHONPATH=/ormas/helpers', '-e', 'NODE_PATH=/ormas/helpers',
+                                      '-e', 'PYTEST_DISABLE_PLUGIN_AUTOLOAD=1']
+                # Keep each tmpfs mounted across install/test phases, with no network.
+                command(options + driver_options + ['--name', name, '--network', 'none', '--detach',
+                                                    '--user', '0:0', '--entrypoint', '/bin/sleep',
+                                                    '--label', 'ormas.verifier=v2',
+                                                    '--label', f'ormas.parentpid={os.getpid()}',
+                                                    '--label', f'ormas.expires={int(time.time()) + cfg["limits"]["timeout_s"] + 10}',
+                                                    cfg['image'], str(cfg['limits']['timeout_s'] + 10)])
+                if rootless and name == candidate_container:
+                    # Prove the selected daemon's actual namespace mapping before
+                    # granting group access or running anything from the checkout.
+                    for kind, host_id in (('uid', uid), ('gid', gid)):
+                        _, mapping = command(['docker', 'exec', '--user', f'{uid}:{gid}', name,
+                                              '/bin/cat', f'/proc/self/{kind}_map'], limit=4096)
+                        _check_rootless_map(mapping, host_id)
+                    for projection_root in (candidate, driver, artifacts, helpers):
+                        _share_rootless_projection(projection_root)
+                    os.chown(bridge_root, -1, gid)
+                    os.chown(bridge_root / 'socket', -1, gid)
+                    bridge_root.chmod(0o710)
+                    (bridge_root / 'socket').chmod(0o660)
+                command(options + ['--name', installer, '--network', 'none', '--user', f'{uid}:{reader_gid}', '--mount',
+                                   f'type=bind,source={projection},target=/source,readonly', cfg['image'], *UMASK_ARGV,
+                                   'cp', '-a', '/source/.', '/work/'])
+                if cfg['install_argv']:
+                    command(options + ['--name', installer, '--network', 'none', '--user', f'{uid}:{reader_gid}', '--mount',
+                                       f'type=bind,source={artifacts},target=/artifacts,readonly', cfg['image'], *UMASK_ARGV,
+                                       '/usr/bin/timeout', '--signal=KILL', str(max(1, int(deadline - time.monotonic())))]
+                            + cfg['install_argv'])
+            if 'service' in cfg:
+                frozen = cfg['service']
+                # Both containers remain network=none. Only this fixed, distinct-UID
+                # core probe can observe the app's loopback, through a direct pipe.
+                probe_uid = 65534 if uid != 65534 else 65533
+
+                def http_observe(request, call_deadline, call_cap):
+                    verify_docker_host()
+                    service.check()
+                    spec = {**request, 'body': base64.b64encode(request['body']).decode(),
+                            'port': frozen['port'], 'cap': call_cap,
+                            'timeout_ms': max(1, int((call_deadline - time.monotonic()) * 1000) - 250)}
+                    argument = base64.b64encode(json.dumps(spec, separators=(',', ':')).encode()).decode()
+                    code, raw = _bounded(
+                        ['docker', 'exec', '--user', f'{probe_uid}:{probe_uid}', '--workdir', '/',
+                         '-e', 'NODE_OPTIONS=', '-e', 'NODE_PATH=', candidate_container, *UMASK_ARGV,
+                         '/usr/bin/node', '-e', NODE_HTTP_PROBE, argument],
+                        cwd=scratch, env=host_env, deadline=call_deadline,
+                        cap=min(1500000, call_cap * 2 + 32768))
+                    if code:
+                        raise RuntimeRefusal('candidate_http_probe_failed')
+                    try:
+                        observed = json.loads(raw)
+                        if isinstance(observed, dict) and isinstance(observed.get('error'), str):
+                            raise RuntimeRefusal(observed['error'])
+                        observed['body'] = base64.b64decode(observed['body'], validate=True)
+                        _http_response(observed, call_cap)
+                        return observed
+                    except (ValueError, TypeError, KeyError):
+                        raise RuntimeRefusal('candidate_http_response_invalid') from None
+                verify_docker_host()
+                service = CandidateService(
+                    ['docker', 'exec', '--user', f'{uid}:{gid}', '--workdir', '/work',
+                     '-e', 'PORT=' + str(frozen['port']), '-e', 'NODE_OPTIONS=', '-e', 'NODE_PATH=',
+                     candidate_container, *UMASK_ARGV, '/usr/bin/node', *frozen['argv'][1:]],
+                    cwd=scratch, env=host_env, deadline=deadline)
+                startup_deadline = min(deadline, time.monotonic() + 20)
+                while True:
+                    service.check()
+                    try:
+                        http_observe({'method': 'GET', 'path': '/', 'headers': {}, 'body': b''},
+                                     min(startup_deadline, time.monotonic() + 2), cap)
+                        break
+                    except RuntimeRefusal as exc:
+                        if str(exc) != 'candidate_http_connection_refused' or time.monotonic() >= startup_deadline:
+                            raise
+                        time.sleep(.1)
+                bridge.http_execute = http_observe
+            code, output = command(["docker", "exec", '--user', f'{uid}:{reader_gid}', verifier, *UMASK_ARGV] + test_argv, required=False)
+            # Drain any observation already accepted by the host before deciding.
+            # A late transport/refusal result must not be hidden by a test report.
             bridge.close()
-        if service is not None:
-            service.close()
-        for root, dirs, files in os.walk(scratch, topdown=True, followlinks=False):
-            os.chmod(root, 0o700)
-        shutil.rmtree(scratch)
-        for sig, handler in old_handlers.items():
-            signal.signal(sig, handler)
-        guard.terminate()
-        guard.wait(timeout=5)
+            sys.stdout.buffer.write(output)
+            sys.stdout.buffer.flush()
+            report = output
+            if report_kind == 'junit-file':
+                report_code, report = command(['docker', 'exec', verifier, *UMASK_ARGV, 'cat', report_path], required=False)
+                if report_code:
+                    raise RuntimeRefusal('structured_test_report_missing')
+            outcome = structured_result(report_kind, report)
+            if bridge.error or not bridge.calls:
+                raise RuntimeRefusal(bridge.error or 'external_candidate_observation_required')
+            if outcome == 'assertion' and bridge.spawn_failure:
+                # The red came from a program the candidate could not start, not
+                # from the behaviour under test; on the base this refuses before
+                # any miner spend.
+                raise RuntimeRefusal('candidate_subprocess_unavailable')
+            if service is not None:
+                service.check()
+                if not bridge.http_observations:
+                    raise RuntimeRefusal('external_http_observation_required')
+            if (code, outcome) not in {(0, 'pass'), (1, 'assertion')}:
+                raise RuntimeRefusal('verifier_did_not_complete_assertions')
+            had_error = False
+            return 86 if outcome == 'assertion' else 0
+        finally:
+            # Cleanup has its own small deadline even after the test exhausts its budget.
+            if guard is not None:
+                for argv in (["docker", "rm", "-f", installer, verifier, candidate_container],
+                             ["docker", "volume", "rm", volume, driver_volume]):
+                    try:
+                        verify_docker_host()
+                    except RuntimeRefusal as exc:
+                        cleanup_refusal = exc
+                        break
+                    try:
+                        subprocess.run(argv, env=host_env, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, timeout=15)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+            if bridge is not None:
+                bridge.close()
+            if service is not None:
+                service.close()
+            for root, dirs, files in os.walk(scratch, topdown=True, followlinks=False):
+                os.chmod(root, 0o700)
+            shutil.rmtree(scratch)
+            for sig, handler in old_handlers.items():
+                signal.signal(sig, handler)
+            if guard is not None:
+                guard.terminate()
+                guard.wait(timeout=5)
+            if cleanup_refusal is not None and not had_error:
+                raise cleanup_refusal
+    finally:
+        if pinned_docker_host is not None:
+            pinned_docker_host.close()
 
 
 if __name__ == "__main__":

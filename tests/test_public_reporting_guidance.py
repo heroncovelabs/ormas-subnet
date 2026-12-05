@@ -30,7 +30,10 @@ def test_source_comments_use_visibly_synthetic_job_ids() -> None:
 
 # main: these runtime bytes are pinned by a served or draft catalog's compiler hash;
 # their comments change only with the next compiler cut.
-_CATALOG_PINNED = frozenset({"ormas_subnet/graded_verifier_runtime.py"})
+_CATALOG_PINNED = frozenset({
+    "ormas_subnet/graded_verifier_runtime.py",
+    "ormas_subnet/client_assets/outcomes_support_history/graded_verifier_runtime.52f474b5db845e58.py",
+})
 
 
 def test_source_does_not_publish_internal_card_references() -> None:

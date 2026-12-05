@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.0.6 — 2026-12-05
+
+- Added the `2026-12-04.1` support catalog, including the Node.js `22.23.2` /
+  `npm 10.9.8` `linux-node-test-v1` profile alongside Python (`linux-python-pytest-v1`
+  and `linux-python-pytest-git-v1`) on Graded catalog digest
+  `sha256:72273ad28035c86b0c318bc9c192c02dd0cd632c78500ac5cf0d3de6a80c2cb4`.
+- Preserved dual-compiler compatibility for frozen Python Graded packets built
+  against the previous `2026-11-16` catalog (`sha256:2b872a78f6e2...`).
+- Updated the admitted measured Nitro Protected miner manifest to
+  `aaff8b8b7a5ec634ebe9b14aa6179506e0700920456a903e24fc1c002b573aea`.
+- Upgrade as for 0.0.5: drain running leases and awards on the old build, back up
+  state, then re-register (`ormas-miner register ...`) and run `ormas-miner doctor`
+  to qualify on the `2026-12-04.1` profiles.
+
 ## 0.0.5 — 2026-11-30
 
 - Miners publish results through gateway-backed `gateway_artifact` delivery, and

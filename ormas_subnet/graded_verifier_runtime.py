@@ -156,6 +156,134 @@ exports.run = (argv, timeout_s = 30) => new Promise((resolve, reject) => {
 });
 '''
 
+# --- graded plain-command mode: begin node-driver ---
+_NODE_STRUCTURED_KINDS = frozenset({'node-junit', 'vitest-junit', 'tsc-noemit'})
+
+CANDIDATE_NODE_DRIVER = r'''"use strict";
+const fs = require("node:fs");
+const {spawn} = require("node:child_process");
+
+function finish(payload, kind) {
+  process.stdout.write(JSON.stringify(payload) + "\n");
+  const assertionFailure = payload.returncode === 1 ||
+    (kind === "tsc-noemit" && payload.returncode === 2);
+  process.exitCode = payload.returncode === 0 ? 0 : assertionFailure ? 1 : 2;
+}
+
+function execute(spec, timeout_s, cap) {
+  return new Promise((resolve, reject) => {
+    if (!spec || !Array.isArray(spec.argv) || !spec.argv.length ||
+        !spec.argv.every(value => typeof value === "string" && value.length > 0) ||
+        !["node-junit", "vitest-junit", "tsc-noemit"].includes(spec.kind) ||
+        typeof spec.report_path !== "string" || !Number.isInteger(timeout_s) ||
+        !Number.isInteger(cap) || timeout_s < 1 || cap < 1) {
+      reject(new Error("invalid_candidate_driver_request"));
+      return;
+    }
+    const child = spawn(spec.argv[0], spec.argv.slice(1), {
+      shell: false, stdio: ["ignore", "pipe", "pipe"]
+    });
+    let stdout = [], stderr = [], captured = 0;
+    let spawnError = "", timedOut = false, outputLimited = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+    }, timeout_s * 1000);
+    function collect(target, chunk) {
+      if (outputLimited) return;
+      captured += chunk.length;
+      if (captured > cap) {
+        outputLimited = true;
+        child.kill("SIGKILL");
+        return;
+      }
+      target.push(chunk);
+    }
+    child.stdout.on("data", chunk => collect(stdout, chunk));
+    child.stderr.on("data", chunk => collect(stderr, chunk));
+    child.on("error", error => { spawnError = error.message; });
+    child.on("close", code => {
+      clearTimeout(timer);
+      const abnormal = Boolean(spawnError || timedOut || outputLimited || !Number.isInteger(code));
+      let returncode = code;
+      if (spawnError) returncode = 127;
+      else if (timedOut) returncode = 124;
+      else if (outputLimited) returncode = 125;
+      else if (!Number.isInteger(returncode)) returncode = 128;
+      const output = Buffer.concat(stdout).toString("utf8");
+      let errors = Buffer.concat(stderr).toString("utf8");
+      if (spawnError) errors += (errors ? "\n" : "") + spawnError;
+      if (timedOut) errors += (errors ? "\n" : "") + "candidate_timeout";
+      if (outputLimited) errors += (errors ? "\n" : "") + "candidate_output_limit";
+      let report = null;
+      if (!abnormal) {
+        try {
+          if (spec.kind === "node-junit") report = output;
+          if (spec.kind === "vitest-junit") {
+            const stat = fs.lstatSync(spec.report_path);
+            if (!stat.isFile()) throw new Error("candidate_report_not_regular_file");
+            if (stat.size > cap) {
+              returncode = 125;
+              errors += (errors ? "\n" : "") + "candidate_report_output_limit";
+            } else {
+              report = fs.readFileSync(spec.report_path, "utf8");
+            }
+          }
+        } catch (_) {
+          report = null;
+        }
+      }
+      resolve({returncode, stdout: spec.kind === "node-junit" ? "" : output, stderr: errors, report});
+    });
+  });
+}
+
+async function main() {
+  const spec = JSON.parse(process.argv[2]);
+  const timeout_s = Number(process.argv[3]);
+  const cap = Number(process.argv[4]);
+  if (process.argv[5] === "--bridge") {
+    const {run} = require("/ormas/helpers/ormas_acceptance.js");
+    const result = await run([
+      "node", "/ormas/helpers/ormas_candidate.js",
+      JSON.stringify(spec), String(timeout_s), String(cap)
+    ], timeout_s);
+    process.stdout.write(result.output);
+    process.exitCode = result.returncode === 0 ? 0 : result.returncode === 1 ? 1 : 2;
+    return;
+  }
+  finish(await execute(spec, timeout_s, cap), spec.kind);
+}
+
+main().catch(error => {
+  process.stderr.write("ormas-node-candidate: " + error.message + "\n");
+  process.exitCode = 2;
+});
+'''
+
+
+def _node_result_report(kind, raw, *, allow_missing=False):
+    """Unwrap trusted driver JSON; never infer evidence from printed markers."""
+    try:
+        payload = json.loads(raw)
+        if (not isinstance(payload, dict)
+                or set(payload) != {'returncode', 'stdout', 'stderr', 'report'}
+                or type(payload['returncode']) is not int
+                or not isinstance(payload['stdout'], str)
+                or not isinstance(payload['stderr'], str)
+                or not (payload['report'] is None or isinstance(payload['report'], str))):
+            raise ValueError
+    except (ValueError, TypeError, UnicodeError):
+        raise RuntimeRefusal('structured_test_report_missing') from None
+    if kind == 'tsc-noemit':
+        return raw, payload
+    if payload['report'] is None:
+        if not allow_missing:
+            raise RuntimeRefusal('structured_test_report_missing')
+        return None, payload
+    return payload['report'].encode(), payload
+
+# --- graded plain-command mode: end node-driver ---
 
 NODE_HTTP_HELPER = NODE_ACCEPTANCE_HELPER + r'''
 const {test} = require("/work/node_modules/@playwright/test");
@@ -572,6 +700,13 @@ def structured_test_argv(cfg, candidate, report_path):
         elif argv[:3] == ['npx', 'playwright', 'test']:
             extra = argv[3:]
             argv = ['playwright', 'test']
+        # --- graded plain-command mode: begin node-npx-argv ---
+        elif profile == 'linux-node-test-v1' and (
+                argv[:3] in (['npx', 'vitest', 'run'], ['npx', 'tsc', '--noEmit'])
+                or argv[:4] in (['npx', '--no-install', 'vitest', 'run'],
+                                ['npx', '--no-install', 'tsc', '--noEmit'])):
+            extra = []
+        # --- graded plain-command mode: end node-npx-argv ---
         else:
             raise RuntimeRefusal('unsupported_profile_command')
         if cfg['argv'][0] == 'npm':
@@ -579,7 +714,18 @@ def structured_test_argv(cfg, candidate, report_path):
             script = manifest.get('scripts', {}).get('test')
             if not isinstance(script, str):
                 raise RuntimeRefusal('test_script_required')
-            argv = shlex.split(script)
+            # --- graded plain-command mode: begin node-npm-script ---
+            # served: argv = shlex.split(script)
+            if profile == 'linux-node-test-v1':
+                if re.search(r'&&|\|\||[;|&<>`\r\n]|\$\(|\$\{', script):
+                    raise RuntimeRefusal('unsupported_profile_command')
+                try:
+                    argv = shlex.split(script)
+                except ValueError:
+                    raise RuntimeRefusal('unsupported_profile_command') from None
+            else:
+                argv = shlex.split(script)
+            # --- graded plain-command mode: end node-npm-script ---
         argv += extra[1:] if extra[:1] == ['--'] else extra
     # --- graded plain-command mode: begin pytest-argv ---
     # served: if profile in {'linux-python-pytest-v1', 'linux-python-pytest-git-v1'} and argv[:3] == ['/work/.venv/bin/python', '-m', 'pytest']:
@@ -604,6 +750,47 @@ def structured_test_argv(cfg, candidate, report_path):
                 '--junitxml=' + report_path, '-o', 'junit_family=xunit2'] + _test_paths(selectors), 'junit-file'
     if profile == 'linux-node-test-v1' and argv[:2] == ['node', '--test']:
         return ['node', '--test', '--test-reporter=junit'] + _test_paths(argv[2:]), 'node-junit'
+    # --- graded plain-command mode: begin node-argv ---
+    if profile == 'linux-node-test-v1':
+        vitest_prefixes = (
+            ['vitest', 'run'], ['npx', 'vitest', 'run'],
+            ['npx', '--no-install', 'vitest', 'run'],
+            ['./node_modules/.bin/vitest', 'run'],
+            ['node', 'node_modules/vitest/vitest.mjs', 'run'],
+        )
+        selectors = None
+        for prefix in vitest_prefixes:
+            if argv[:len(prefix)] == prefix:
+                selectors = argv[len(prefix):]
+                break
+        if selectors is not None:
+            safe_flags = {'--silent', '--bail', '--run'}
+            if any(arg.startswith('-') and arg not in safe_flags for arg in selectors):
+                raise RuntimeRefusal('unsupported_vitest_option')
+            selectors = [arg for arg in selectors if arg not in safe_flags]
+            return ['node', 'node_modules/vitest/vitest.mjs', 'run', '--reporter=junit',
+                    '--outputFile=' + report_path] + _test_paths(selectors), 'vitest-junit'
+        tsc_prefixes = (
+            ['tsc', '--noEmit'], ['npx', 'tsc', '--noEmit'],
+            ['npx', '--no-install', 'tsc', '--noEmit'],
+            ['./node_modules/.bin/tsc', '--noEmit'],
+            ['node', 'node_modules/typescript/bin/tsc', '--noEmit'],
+        )
+        for prefix in tsc_prefixes:
+            if argv[:len(prefix)] == prefix:
+                args = argv[len(prefix):]
+                if not args:
+                    project = []
+                elif (len(args) == 2 and args[0] in {'-p', '--project'}
+                      and args[1] and not args[1].startswith(('/', '~', '-'))
+                      and '\\' not in args[1]
+                      and '..' not in args[1].split('/')):
+                    project = args
+                else:
+                    raise RuntimeRefusal('unsupported_tsc_option')
+                return ['node', 'node_modules/typescript/bin/tsc', '--noEmit',
+                        '--pretty', 'false', *project], 'tsc-noemit'
+    # --- graded plain-command mode: end node-argv ---
     if profile in {'linux-node-browser-v1', 'linux-node-browser-http-v1'}:
         if argv[:2] == ['playwright', 'test']:
             args = argv[2:]
@@ -619,7 +806,10 @@ def structured_test_argv(cfg, candidate, report_path):
 
 
 def _test_paths(args):
-    if not args or any(not isinstance(a, str) or a.startswith(('-', '/', '~'))
+    # --- graded plain-command mode: begin node-test-paths ---
+    # served: if not args or any(not isinstance(a, str) or a.startswith(('-', '/', '~'))
+    if not args or any(not isinstance(a, str) or not a or a.startswith(('-', '/', '~'))
+    # --- graded plain-command mode: end node-test-paths ---
                        or '..' in a.split('/') or a in {';', '&&', '|', '&'} for a in args):
         raise RuntimeRefusal('explicit_test_paths_required')
     return args
@@ -627,7 +817,10 @@ def _test_paths(args):
 
 def structured_result(kind, raw):
     """Return pass/assertion/setup from actual case records; ignore captured output."""
-    if kind in {'junit-file', 'node-junit'}:
+    # --- graded plain-command mode: begin node-result-kind ---
+    # served: if kind in {'junit-file', 'node-junit'}:
+    if kind in {'junit-file', 'node-junit', 'vitest-junit'}:
+    # --- graded plain-command mode: end node-result-kind ---
         if b'<!DOCTYPE' in raw or b'<!ENTITY' in raw:
             return 'setup'
         try:
@@ -655,9 +848,32 @@ def structured_result(kind, raw):
                               or f.get('message') == 'Failed' for f in failures)
                 # --- graded plain-command mode: end junit-failures ---
             else:
-                genuine = all('ERR_ASSERTION' in ''.join(f.itertext()) for f in failures)
+                # --- graded plain-command mode: begin node-failure-classification ---
+                # served: genuine = all('ERR_ASSERTION' in ''.join(f.itertext()) for f in failures)
+                genuine = True
+                # --- graded plain-command mode: end node-failure-classification ---
             return 'assertion' if genuine else 'setup'
         return 'pass' if any(c.find('skipped') is None for c in cases) else 'setup'
+    # --- graded plain-command mode: begin node-tsc-results ---
+    if kind == 'tsc-noemit':
+        try:
+            payload = json.loads(raw)
+            if (not isinstance(payload, dict)
+                    or not {'returncode', 'stdout', 'stderr'} <= set(payload)
+                    or type(payload['returncode']) is not int
+                    or not isinstance(payload['stdout'], str)
+                    or not isinstance(payload['stderr'], str)):
+                return 'setup'
+            output = re.sub(r'\x1b\[[0-9;]*m', '', payload['stdout'] + '\n' + payload['stderr'])
+            diagnostics = bool(re.search(r'\berror TS\d+:', output))
+            fatal = bool(re.search(r'\bTS(?:5058|5083|6053)\b|Cannot find module|ENOENT', output))
+            if payload['returncode'] == 0:
+                return 'pass' if not diagnostics else 'setup'
+            return ('assertion' if payload['returncode'] in {1, 2}
+                    and diagnostics and not fatal else 'setup')
+        except (ValueError, TypeError, AttributeError):
+            return 'setup'
+    # --- graded plain-command mode: end node-tsc-results ---
     if kind == 'playwright-json':
         try:
             report = json.loads(raw)
@@ -1587,13 +1803,32 @@ def _validate_config(cfg):
     # --- graded plain-command mode: begin candidate-validation ---
     if 'candidate_argv' in cfg:
         argv = cfg['candidate_argv']
-        if (cfg['profile_id'] not in _PYTEST_PROFILE_IDS or argv != cfg['argv']
+        if (cfg['profile_id'] != 'linux-node-test-v1'
+                and (cfg['profile_id'] not in _PYTEST_PROFILE_IDS or argv != cfg['argv']
                 or argv[:3] != ['/work/.venv/bin/python', '-m', 'pytest']
                 or len(argv) > 128
                 or any(len(a) > 16384 or a.startswith(('/', '~')) or '..' in a.split('/')
-                       for a in argv[3:])):
+                       for a in argv[3:]))):
             raise RuntimeRefusal('invalid_candidate_argv')
     # --- graded plain-command mode: end candidate-validation ---
+    # --- graded plain-command mode: begin node-candidate-validation ---
+    if 'candidate_argv' in cfg and cfg['profile_id'] == 'linux-node-test-v1':
+        argv = cfg['candidate_argv']
+        if (not argv or argv != cfg['argv'] or len(argv) > 128
+                or any(len(a) > 16384 or a.startswith(('/', '~')) or '..' in a.split('/')
+                       for a in argv[1:])):
+            raise RuntimeRefusal('invalid_candidate_argv')
+        if argv[0] == 'npm':
+            if (argv[:2] not in (['npm', 'test'], ['npm', 'run'])
+                    or (argv[:2] == ['npm', 'run'] and argv[2:3] != ['test'])):
+                raise RuntimeRefusal('invalid_candidate_argv')
+            # The frozen package script is expanded by structured_test_argv after projection.
+        else:
+            try:
+                structured_test_argv(cfg, None, '/tmp/ormas-node-candidate.xml')
+            except RuntimeRefusal:
+                raise RuntimeRefusal('invalid_candidate_argv') from None
+    # --- graded plain-command mode: end node-candidate-validation ---
     files = cfg['acceptance_files']
     if not isinstance(files, dict) or not files or len(files) > 1000 or any(
             not isinstance(name, str) or name.startswith(('/', '~')) or '\\' in name
@@ -1772,6 +2007,15 @@ def run_verifier(cfg, *, cwd=None):
             return _bounded(['docker', 'exec', '--user', f'{uid}:{gid}', candidate_container, *UMASK_ARGV,
                              '/usr/bin/timeout', '--signal=KILL', str(max(1, int(call_deadline - time.monotonic())))] + argv,
                             cwd=scratch, deadline=call_deadline, cap=call_cap, env=host_env)
+        # --- graded plain-command mode: begin node-driver-selection ---
+        if report_kind in _NODE_STRUCTURED_KINDS:
+            (helpers / 'ormas_candidate.js').write_text(CANDIDATE_NODE_DRIVER)
+            node_spec = json.dumps({'argv': test_argv, 'kind': report_kind, 'report_path': report_path})
+            test_argv = ['node', '/ormas/helpers/ormas_candidate.js', node_spec,
+                         str(cfg['limits']['timeout_s']), str(cap)]
+            if 'candidate_argv' in cfg:
+                test_argv.append('--bridge')
+        # --- graded plain-command mode: end node-driver-selection ---
         # --- graded plain-command mode: begin bridge-driver ---
         if bridge_socket_root is not None:
             bridge_root = bridge_socket_root
@@ -1782,8 +2026,9 @@ def run_verifier(cfg, *, cwd=None):
         report_container = verifier
         if 'candidate_argv' in cfg:
             report_container = candidate_container
-            test_argv = ['/work/.venv/bin/python', '-I', '-S', '/ormas/helpers/ormas_candidate.py',
-                         json.dumps(test_argv), str(cfg['limits']['timeout_s']), str(cap)]
+            if report_kind not in _NODE_STRUCTURED_KINDS:
+                test_argv = ['/work/.venv/bin/python', '-I', '-S', '/ormas/helpers/ormas_candidate.py',
+                             json.dumps(test_argv), str(cfg['limits']['timeout_s']), str(cap)]
             # Keep pytest's own exit status from the trusted bridge; the driver
             # folds 2 (interrupted) and 5 (no tests collected) into one exit.
             bridge.candidate_returncode = None
@@ -1804,6 +2049,10 @@ def run_verifier(cfg, *, cwd=None):
                                   '--mount', f'type=bind,source={helpers},target=/ormas/helpers,readonly',
                                   '-e', 'PYTHONPATH=/ormas/helpers', '-e', 'NODE_PATH=/ormas/helpers',
                                   '-e', 'PYTEST_DISABLE_PLUGIN_AUTOLOAD=1']
+            # --- graded plain-command mode: begin node-candidate-helpers ---
+            if name == candidate_container and 'candidate_argv' in cfg and report_kind in _NODE_STRUCTURED_KINDS:
+                driver_options = ['--mount', f'type=bind,source={helpers},target=/ormas/helpers,readonly']
+            # --- graded plain-command mode: end node-candidate-helpers ---
             # Keep each tmpfs mounted across install/test phases, with no network.
             command(options + driver_options + ['--name', name, '--network', 'none', '--detach',
                                                 '--user', '0:0', '--entrypoint', '/bin/sleep',
@@ -1884,6 +2133,25 @@ def run_verifier(cfg, *, cwd=None):
         sys.stdout.buffer.write(output)
         sys.stdout.buffer.flush()
         report = output
+        # --- graded plain-command mode: begin node-result-parsing ---
+        if report_kind in _NODE_STRUCTURED_KINDS:
+            if bridge.error:
+                raise RuntimeRefusal(bridge.error)
+            report, node_payload = _node_result_report(report_kind, report, allow_missing=True)
+            node_returncode = node_payload['returncode']
+            if node_returncode == 124:
+                raise RuntimeRefusal('verification_timeout')
+            if node_returncode == 125:
+                raise RuntimeRefusal('verification_output_limit')
+            valid_returncodes = {0, 1, 2} if report_kind == 'tsc-noemit' else {0, 1}
+            if node_returncode not in valid_returncodes:
+                raise RuntimeRefusal('verifier_did_not_complete_assertions')
+            if report is None:
+                raise RuntimeRefusal('structured_test_report_missing')
+            expected_code = 0 if node_returncode == 0 else 1
+            if code != expected_code:
+                raise RuntimeRefusal('verifier_did_not_complete_assertions')
+        # --- graded plain-command mode: end node-result-parsing ---
         if report_kind == 'junit-file':
             # --- graded plain-command mode: begin candidate-report ---
             # served: report_code, report = command(['docker', 'exec', verifier, *UMASK_ARGV, 'cat', report_path], required=False)

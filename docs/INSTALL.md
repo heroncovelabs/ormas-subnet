@@ -134,6 +134,34 @@ Failed checks return exit code 1; warnings alone do not fail doctor. A missing
 `~/.local/bin` on `PATH` and a missing hotkey are warnings. Account enablement
 and qualification remain separate checks.
 
+## Multiple workers behind one UID
+
+A mining organization can run several worker processes or hosts behind one SN76
+UID. Register each worker with the same chosen `miner_id`. The gateway assigns a
+distinct `runner_id` to each registration; save it in that worker's own
+configuration and pass it on every poll, offer, claim, heartbeat and completion.
+
+The organization has one verified hotkey. Accepted receipts from every worker
+carry the same canonical `worker_id`, so their deliveries aggregate onto that
+hotkey's UID rather than creating another identity. Retiring one worker does not
+rotate or rebind the hotkey while an authorized sibling remains active.
+
+Extra live workers are refused until the operator enables
+`multi_worker_enabled` for the organization. Ask the operator to set its
+`max_concurrent_jobs` and `daily_claim_cap` as well. Organization concurrency
+and daily claim limits are shared across all siblings; a worker's registered
+`capacity` does not multiply either organization limit. Per-token daily claim
+caps (default 50 unless overridden) always apply. When an organization
+`daily_claim_cap` is also configured, both caps are enforced simultaneously;
+exceeding either cap returns `429`.
+
+The offer head is org-scoped for anti-stuffing: siblings cannot use separate
+registrations to stuff one job's offer book. A healthy sibling also does not
+make a stale sibling healthy; use the private dashboard's per-worker health,
+`last_seen_at` and `capacity` view when checking the organization. Protected
+workers need a distinct Protected `miner_slot` and qualification per enclave;
+never share a slot between enclaves.
+
 ## Re-register and verify Standard Graded readiness
 
 After upgrading to SDK `v0.0.5` or later, register again with the same miner

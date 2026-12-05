@@ -1,6 +1,6 @@
 {
   "schema_version": "outcomes.support-catalog.v1",
-  "revision": "draft-2026-11-16-7cdead20-NOT-SERVED",
+  "revision": "draft-2026-12-04-cd0f8114-NOT-SERVED",
   "repository_visibility": [
     "public",
     "private"
@@ -125,8 +125,66 @@
         "symlinks": false,
         "submodules": "uninitialized-pointers-v1"
       }
+    },
+    {
+      "profile_id": "linux-node-test-v1",
+      "status": "development",
+      "image": "node@sha256:48e4b67d85f87bd551df43704e24d252f56cc5f8e9718841aace50f19948f0f9",
+      "platform": "linux/amd64",
+      "os": "linux",
+      "arch": "x86_64",
+      "runtime": {
+        "kind": "node",
+        "version": "22.23.2"
+      },
+      "package_manager": {
+        "kind": "npm",
+        "version": "10.9.8"
+      },
+      "browser": null,
+      "lock_format": "npm-lock-v3",
+      "network": {
+        "install": "public-internet",
+        "verify": "none"
+      },
+      "workspace_mode": "oci-v1",
+      "system_packages": [],
+      "services": [],
+      "limits": {
+        "timeout_s": 600,
+        "cpus": 2,
+        "memory_mib": 4096,
+        "disk_mib": 4096,
+        "output_bytes": 1048576,
+        "max_files": 10000,
+        "max_bytes": 67108864
+      },
+      "verifier_class": "node-behavioral-v1",
+      "build_system": "npm",
+      "installer_argv": [
+        "/bin/sh",
+        "-c",
+        "mkdir /work/.ormas-install && cp /artifacts/package*.json /work/.ormas-install/ && cd /work/.ormas-install && for artifact in /artifacts/*.tgz; do [ ! -f \"$artifact\" ] || npm cache add \"$artifact\" --cache /work/.ormas-cache --offline --ignore-scripts --userconfig=/artifacts/npmrc-user --globalconfig=/artifacts/npmrc-global; done && npm ci --offline --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org --cache=/work/.ormas-cache --userconfig=/artifacts/npmrc-user --globalconfig=/artifacts/npmrc-global && if [ -d node_modules ]; then mv node_modules /work/node_modules; fi"
+      ],
+      "acceptance_mode": "external-driver-v1",
+      "supported_interfaces": [
+        "command-output"
+      ],
+      "publication": {
+        "protocol": "github-artifact-v1",
+        "max_changed_files": 100,
+        "timeout_s": 120,
+        "max_attempts": 2,
+        "max_api_calls": 220,
+        "body_receive_timeout_s": 30,
+        "max_recovery_api_calls": 4
+      },
+      "repository_features": {
+        "symlinks": false,
+        "submodules": false
+      }
     }
   ],
-  "verifier_compiler_sha256": "52f474b5db845e5820a9dc41c4df64603ad0af2f1ff09e493fd42eac2f66e05e",
+  "verifier_compiler_sha256": "cd0f811494e2a45541b53e88595a51c7e3f994736158626449ba50feabfadcc1",
   "acceptance_level": "graded"
 }

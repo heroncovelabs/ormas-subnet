@@ -26,13 +26,27 @@ def test_public_result_exit_and_verify_timeout_return_reject(tmp_path, monkeypat
     recorded = []
     exits = iter([86, 0])
 
-    def run(*args, **kwargs):
-        recorded.append(kwargs)
-        return subprocess.CompletedProcess(args, next(exits))
+    class _FakePopen:
+        pid = 12345
 
-    monkeypatch.setattr(skeleton.subprocess, 'run', run)
+        def __init__(self, argv, **kwargs):
+            self._kwargs = dict(kwargs)
+            self.returncode = next(exits)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return None
+
+        def communicate(self, timeout=None):
+            recorded.append({**self._kwargs, 'timeout': timeout})
+            return '', ''
+
+    monkeypatch.setattr(skeleton.subprocess, 'Popen', _FakePopen)
     assert instance._decide(assignment, tmp_path) == 'accept'
     assert [mapping.get('timeout') for mapping in recorded] == [65.0, 65.0]
+    assert [mapping.get('start_new_session') for mapping in recorded] == [True, True]
 
     result_exits = iter([86, 98])
     monkeypatch.setattr(module, '_run_verify_command', lambda command, **kwargs: next(result_exits))

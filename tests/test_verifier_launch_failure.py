@@ -242,7 +242,10 @@ def test_L1_callback_sees_same_launch_exception_once(
         launches.append(kwargs)
         raise error
 
-    monkeypatch.setattr(skeleton.subprocess, "run", launch)
+    if timeout_s is None:
+        monkeypatch.setattr(skeleton.subprocess, "run", launch)
+    else:
+        monkeypatch.setattr(skeleton.subprocess, "Popen", launch)
     monkeypatch.setattr(skeleton, "verification_call", lambda _cmd, env, **_kw: _bound(env))
     kwargs = dict(cwd=tmp_path, timeout_s=timeout_s, raise_setup_errors=raise_setup_errors,
                   on_launch_error=seen.append)
@@ -257,7 +260,7 @@ def test_L1_callback_sees_same_launch_exception_once(
     if timeout_s is None:
         assert "timeout" not in launches[0]
     else:
-        assert launches[0]["timeout"] == timeout_s
+        assert launches[0]["start_new_session"] is True
 
 
 @contextmanager
@@ -296,11 +299,29 @@ def test_timeout_propagates_without_launch_callback(tmp_path, monkeypatch):
     seen = []
     error = subprocess.TimeoutExpired("verifier", 5)
 
-    def launch(*args, **kwargs):
-        raise error
+    class _TimeoutPopen:
+        pid = 54321
+        returncode = None
+
+        def __init__(self, *args, **kwargs):
+            assert kwargs.get("start_new_session") is True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return None
+
+        def communicate(self, timeout=None):
+            assert timeout == 5
+            raise error
+
+        def wait(self, timeout=None):
+            return -9
 
     monkeypatch.setattr(skeleton, "verification_call", lambda _cmd, env, **_kw: _bound(env))
-    monkeypatch.setattr(skeleton.subprocess, "run", launch)
+    monkeypatch.setattr(skeleton.subprocess, "Popen", _TimeoutPopen)
+    monkeypatch.setattr(skeleton.os, "killpg", lambda _pid, _sig: None)
     with pytest.raises(subprocess.TimeoutExpired) as caught:
         skeleton._run_verify_command("verifier", cwd=tmp_path, timeout_s=5,
                                      on_launch_error=seen.append)
