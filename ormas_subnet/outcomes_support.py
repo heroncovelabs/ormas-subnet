@@ -85,6 +85,8 @@ _ACTIVE_VERIFIER_COMPILERS = frozenset({
     '52f474b5db845e5820a9dc41c4df64603ad0af2f1ff09e493fd42eac2f66e05e',
     # Unit 1b: Graded plain Node commands; 52f474… stays active for frozen Python catalogs.
     'cd0f811494e2a45541b53e88595a51c7e3f994736158626449ba50feabfadcc1',
+    # Rootless Node candidates mount only their readable driver; prior Graded compilers stay active.
+    '5ab81d70cf2ee7b4410208a90174817d34553e45cbf6dacf3a1590a5e22e2596',
 })
 
 

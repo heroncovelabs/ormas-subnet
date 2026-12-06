@@ -3280,7 +3280,8 @@ class MinerSkeleton:
         401/403) additionally backs off: the n-th consecutive refusal sleeps
         ``min(base * 2 ** (n - 1), cap)`` (see :meth:`_claim_refusal_backoff_s`),
         and any successful claim — 2xx, whether it returns a lease or an empty
-        idle page — resets the schedule. Transport errors (``HTTPError`` /
+        idle page — resets the schedule. A 429 ``Retry-After`` header raises
+        that sleep to the server minimum. Transport errors (``HTTPError`` /
         ``OSError``) are not refusals: they keep the plain poll cadence.
         """
         interval = self.poll_interval_s if poll_interval_s is None else poll_interval_s
@@ -3307,7 +3308,12 @@ class MinerSkeleton:
                         "type": exc.error_type,
                         "at": time.time(),
                     }
-                    idle_sleep(self._claim_refusal_backoff_s(interval=interval))
+                    delay = self._claim_refusal_backoff_s(interval=interval)
+                    if exc.status_code == 429 and exc.retry_after_s is not None:
+                        # Retry-After is a server minimum, even when the local
+                        # refusal schedule or its configured cap is shorter.
+                        delay = max(delay, float(exc.retry_after_s))
+                    idle_sleep(delay)
                     continue
             else:
                 # A 2xx claim — a lease or an idle page — resets the schedule.

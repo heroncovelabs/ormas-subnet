@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.0.7 — 2026-12-06
+
+- Isolated Node.js Graded candidate helper scripts into a dedicated read-only
+  `node_helpers` mount (`0755`/`0644`) so rootless Docker validators and runners
+  execute `linux-node-test-v1` (and other Node Graded profiles) without exposing
+  host group 0 or acceptance helpers to the candidate container. Updated the
+  active Graded catalog to `sha256:285e3656c19c481f577374c7df86f16d03d1398a3d60ec5e82983a84b3c26f75`
+  (compiler `5ab81d70cf2ee7b4410208a90174817d34553e45cbf6dacf3a1590a5e22e2596`).
+- Archived the `2026-12-04.1` Graded catalog (`sha256:72273ad28035c86b0c318bc9c192c02dd0cd632c78500ac5cf0d3de6a80c2cb4`)
+  and compiler (`cd0f811494e2a455...`) alongside `2026-11-16` so existing Python
+  qualifications and frozen packets continue running uninterrupted — miners on
+  `0.0.6` serving Python only do not need an immediate upgrade.
+- Honored gateway `Retry-After` / HTTP 429 poll backoff in the thin client and
+  reduced idle poll pressure in the reference runner skeleton.
+- Updated the admitted measured Nitro Private miner manifest (`image_digest`
+  `748f62f34a772bd979f38f5063da6b3e8bba4cca2a0041818d1c4970185d0734`).
+- Upgrade (for Node Graded profiles and poll backoff): drain running leases and
+  awards, re-run `curl -fsSL https://ormas.ai/install.sh | bash` (or
+  `pip install --upgrade git+https://github.com/heroncovelabs/ormas-subnet@v0.0.7`),
+  restart the runner, and verify with `ormas-miner doctor`.
+
 ## 0.0.6 — 2026-12-05
 
 - Added the `2026-12-04.1` support catalog, including the Node.js `22.23.2` /

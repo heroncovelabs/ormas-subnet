@@ -33,6 +33,7 @@ def test_source_comments_use_visibly_synthetic_job_ids() -> None:
 _CATALOG_PINNED = frozenset({
     "ormas_subnet/graded_verifier_runtime.py",
     "ormas_subnet/client_assets/outcomes_support_history/graded_verifier_runtime.52f474b5db845e58.py",
+    "ormas_subnet/client_assets/outcomes_support_history/graded_verifier_runtime.cd0f811494e2a455.py",
 })
 
 

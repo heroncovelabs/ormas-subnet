@@ -182,7 +182,8 @@ class OrmasGatewayError(RuntimeError):
     leaves the operator with only a status code. This error instead carries the
     parsed ``status_code`` / ``error_type`` / ``message``, and its string names
     them (falling back to the raw response text when the body is not the
-    structured shape).
+    structured shape). HTTP 429 also exposes an integer ``Retry-After`` header
+    as ``retry_after_s`` when present.
     """
 
     def __init__(
@@ -191,10 +192,12 @@ class OrmasGatewayError(RuntimeError):
         status_code: int | None,
         error_type: str | None,
         message: str,
+        retry_after_s: int | None = None,
     ) -> None:
         self.status_code = status_code
         self.error_type = error_type
         self.message = message
+        self.retry_after_s = retry_after_s
         label = f"HTTP {status_code}" if status_code is not None else "HTTP error"
         type_part = f" [{error_type}]" if error_type else ""
         super().__init__(f"gateway {label}{type_part}: {message}")
@@ -314,10 +317,26 @@ class OrmasMinerClient:
             if detail is None:
                 text = getattr(resp, "text", None)
                 detail = str(text) if text else str(exc)
+            status_code = getattr(resp, "status_code", None)
+            retry_after_s: int | None = None
+            if status_code == 429:
+                headers = getattr(resp, "headers", None)
+                raw_retry_after = headers.get("Retry-After") if headers is not None else None
+                if raw_retry_after is None and headers is not None:
+                    raw_retry_after = headers.get("retry-after")
+                if raw_retry_after is not None:
+                    try:
+                        parsed_retry_after = int(str(raw_retry_after).strip())
+                    except (TypeError, ValueError):
+                        pass
+                    else:
+                        if parsed_retry_after >= 0:
+                            retry_after_s = parsed_retry_after
             raise OrmasGatewayError(
-                status_code=getattr(resp, "status_code", None),
+                status_code=status_code,
                 error_type=error_type,
                 message=detail,
+                retry_after_s=retry_after_s,
             ) from exc
 
     # ------------------------------------------------------------------

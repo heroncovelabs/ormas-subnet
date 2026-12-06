@@ -2014,6 +2014,11 @@ def run_verifier(cfg, *, cwd=None):
             test_argv = ['node', '/ormas/helpers/ormas_candidate.js', node_spec,
                          str(cfg['limits']['timeout_s']), str(cap)]
             if 'candidate_argv' in cfg:
+                node_helpers = scratch / 'node_helpers'
+                node_helpers.mkdir()
+                (node_helpers / 'ormas_candidate.js').write_text(CANDIDATE_NODE_DRIVER)
+                node_helpers.chmod(0o755)
+                (node_helpers / 'ormas_candidate.js').chmod(0o644)
                 test_argv.append('--bridge')
         # --- graded plain-command mode: end node-driver-selection ---
         # --- graded plain-command mode: begin bridge-driver ---
@@ -2051,7 +2056,7 @@ def run_verifier(cfg, *, cwd=None):
                                   '-e', 'PYTEST_DISABLE_PLUGIN_AUTOLOAD=1']
             # --- graded plain-command mode: begin node-candidate-helpers ---
             if name == candidate_container and 'candidate_argv' in cfg and report_kind in _NODE_STRUCTURED_KINDS:
-                driver_options = ['--mount', f'type=bind,source={helpers},target=/ormas/helpers,readonly']
+                driver_options = ['--mount', f'type=bind,source={node_helpers},target=/ormas/helpers,readonly']
             # --- graded plain-command mode: end node-candidate-helpers ---
             # Keep each tmpfs mounted across install/test phases, with no network.
             command(options + driver_options + ['--name', name, '--network', 'none', '--detach',
