@@ -2752,80 +2752,94 @@ class MinerSkeleton:
                     'completion_attempts': 0, 'completion_error': None,
                     'settlement': None, 'recovered': True}
         self.last_run = last_run
-        if pending['stage'] == 'claimed':
-            # The process died before a bounded artifact was durably captured.
-            # Its provider outcome is unknown, so do not call the solver again.
-            self._report_lease_failure(lease, draft, RecoveryRequired('public execution interrupted'), start)
-            return self._public_recovery.pending() is None
-        if pending['stage'] == 'artifact' and draft.work_packet is None:
-            _LOGGER.warning('public task %s recovery skipped: legacy artifact record '
-                            'has no work_packet; retained as history', draft.task_id)
-            self._public_recovery.acknowledge()
-            return True
-        if pending.get('version') != 2 and not (
-            pending.get('version') == 1 and pending['stage'] == 'completion'
-        ):
-            raise RecoveryRequired(
-                'legacy public recovery lacks frozen publication scope authorization'
-            )
-        if pending['stage'] == 'artifact':
-            graded = _graded_packet(draft) is not None
-            try:
-                workdir = contained_workdir(
-                    self.config.workdir_root, draft.task_id, field_name="task_id"
-                )
-            except ValueError:
-                raise RecoveryRequired('public recovery checkout is missing or unsafe') from None
-            if not graded and delivery_mode != 'gateway_artifact' and (workdir.is_symlink() or not workdir.is_dir()):
-                raise RecoveryRequired('public recovery checkout is missing or unsafe')
-            try:
-                publish = self._publish_graded if graded else self._publish_public
-                result_ref, result = publish(
-                    lease, draft, workdir, SolveResult(**pending['result']),
-                    capture=pending['capture'],
-                )
-            except Exception as exc:
-                if self._resolve_graded_artifact_refusal(lease, draft, exc, start):
-                    return self._public_recovery.pending() is None
-                if (not isinstance(exc, OrmasGatewayError)
-                        or exc.status_code != 409 or exc.error_type != 'lease_lost'):
-                    raise
-                self.cancelled.set()
-                last_run['lease_lost'] = True
-                self._acknowledge_public(None)
-                return True
-            capture = pending['capture']
-            self._freeze_public_completion(lease, result_ref, result, capture, graded=graded)
-            pending = self._public_recovery.pending()
-        kwargs = self._public_recovery.completion_for_wire(pending)
-        terminal_wire = kwargs['terminal']
-        capture = _without_legacy_error(kwargs['capture'])
-        if (_graded_packet(draft) is not None
-                and terminal_wire.get('verification_state') == 'verified'):
-            capture['graded_artifact_digest'] = pending['artifact_sha256']
+        # Renew the recovered lease for the whole recovery, as _run_leased_task does.
+        stop = threading.Event()
+        state: dict[str, int] = {"renewals": 0}
+        heartbeat = threading.Thread(
+            target=self._heartbeat_loop, args=(draft.task_id, lease, stop, state), daemon=True,
+        )
+        heartbeat.start()
         try:
-            response = self._complete_with_retry(
-                draft.task_id, lease, start, receipt=TaskReceipt.from_wire(kwargs['receipt']),
-                terminal=TaskTerminal.from_wire(terminal_wire),
-                capture=capture,
-                last_run=last_run,
-            )
-        except OrmasGatewayError as exc:
-            if not (_terminal_refusal(exc)
-                    and (terminal_wire.get('verification_state') in {'failed', 'aborted'}
-                         or (_graded_packet(draft) is not None
-                             and terminal_wire.get('verification_state') == 'publish_failed'))):
-                raise
-            # The gateway permanently refused this failure report: log it once
-            # and release the retained record instead of replaying it forever.
-            _LOGGER.warning(
-                "public failure report for task %s refused by gateway %s [%s]; releasing record",
-                draft.task_id, exc.status_code, exc.error_type,
-            )
-            self._public_recovery.acknowledge()
-            return True
-        self._acknowledge_public(response)
-        return self._public_recovery.pending() is None
+            if pending['stage'] == 'claimed':
+                # The process died before a bounded artifact was durably captured.
+                # Its provider outcome is unknown, so do not call the solver again.
+                self._report_lease_failure(lease, draft, RecoveryRequired('public execution interrupted'), start)
+                return self._public_recovery.pending() is None
+            if pending['stage'] == 'artifact' and draft.work_packet is None:
+                _LOGGER.warning('public task %s recovery skipped: legacy artifact record '
+                                'has no work_packet; retained as history', draft.task_id)
+                self._public_recovery.acknowledge()
+                return True
+            if pending.get('version') != 2 and not (
+                pending.get('version') == 1 and pending['stage'] == 'completion'
+            ):
+                raise RecoveryRequired(
+                    'legacy public recovery lacks frozen publication scope authorization'
+                )
+            if pending['stage'] == 'artifact':
+                graded = _graded_packet(draft) is not None
+                try:
+                    workdir = contained_workdir(
+                        self.config.workdir_root, draft.task_id, field_name="task_id"
+                    )
+                except ValueError:
+                    raise RecoveryRequired('public recovery checkout is missing or unsafe') from None
+                if not graded and delivery_mode != 'gateway_artifact' and (workdir.is_symlink() or not workdir.is_dir()):
+                    raise RecoveryRequired('public recovery checkout is missing or unsafe')
+                try:
+                    publish = self._publish_graded if graded else self._publish_public
+                    result_ref, result = publish(
+                        lease, draft, workdir, SolveResult(**pending['result']),
+                        capture=pending['capture'],
+                    )
+                except Exception as exc:
+                    if self._resolve_graded_artifact_refusal(lease, draft, exc, start):
+                        return self._public_recovery.pending() is None
+                    if (not isinstance(exc, OrmasGatewayError)
+                            or exc.status_code != 409 or exc.error_type != 'lease_lost'):
+                        raise
+                    self.cancelled.set()
+                    last_run['lease_lost'] = True
+                    self._acknowledge_public(None)
+                    return True
+                capture = pending['capture']
+                self._freeze_public_completion(lease, result_ref, result, capture, graded=graded)
+                pending = self._public_recovery.pending()
+            kwargs = self._public_recovery.completion_for_wire(pending)
+            terminal_wire = kwargs['terminal']
+            capture = _without_legacy_error(kwargs['capture'])
+            if (_graded_packet(draft) is not None
+                    and terminal_wire.get('verification_state') == 'verified'):
+                capture['graded_artifact_digest'] = pending['artifact_sha256']
+            try:
+                response = self._complete_with_retry(
+                    draft.task_id, lease, start, receipt=TaskReceipt.from_wire(kwargs['receipt']),
+                    terminal=TaskTerminal.from_wire(terminal_wire),
+                    capture=capture,
+                    last_run=last_run,
+                )
+            except OrmasGatewayError as exc:
+                if not (_terminal_refusal(exc)
+                        and (terminal_wire.get('verification_state') in {'failed', 'aborted'}
+                             or (_graded_packet(draft) is not None
+                                 and terminal_wire.get('verification_state') == 'publish_failed'))):
+                    raise
+                # The gateway permanently refused this failure report: log it once
+                # and release the retained record instead of replaying it forever.
+                _LOGGER.warning(
+                    "public failure report for task %s refused by gateway %s [%s]; releasing record",
+                    draft.task_id, exc.status_code, exc.error_type,
+                )
+                self._public_recovery.acknowledge()
+                return True
+            self._acknowledge_public(response)
+            return self._public_recovery.pending() is None
+        finally:
+            stop.set()
+            heartbeat.join(timeout=5.0)
+            last_run['renewals'] = state.get('renewals', 0)
+            if self.cancelled.is_set():
+                last_run['lease_lost'] = True
 
     def _settled_price(self, lease: TaskLease, result: SolveResult, state: str) -> float | None:
         if state != "verified" or getattr(lease, "offer_kind", None) != "limit":
