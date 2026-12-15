@@ -43,6 +43,7 @@ from ._trusted_tools import (
     trusted_path_directory_for,
 )
 from ._workdir import contained_workdir
+from .outcomes_support import prepare_python_c_stdin_handoff
 from .client import (
     OrmasGatewayError,
     OrmasMinerClient,
@@ -1240,10 +1241,11 @@ def _run_verify_command(
         try:
             with verification_call(verify_command, env, cwd=cwd,
                                    identity=evidence_identity) as bound_env:
+                launch_argv, stdin_script = prepare_python_c_stdin_handoff(argv)
                 if bwrap_path is not None:
                     exec_argv = _bwrap_verifier_argv(
                         bwrap_path,
-                        argv,
+                        launch_argv,
                         cwd=cwd,
                         sandbox_env=bound_env,
                         trusted_home=None,
@@ -1251,15 +1253,17 @@ def _run_verify_command(
                     )
                     exec_env = dict(_VERIFIER_BWRAP_HOST_ENV)
                 else:
-                    exec_argv = argv
+                    exec_argv = launch_argv
                     exec_env = bound_env
                 # None keeps today's unbounded run: the keyword is omitted, not
                 # passed as timeout=None. Any other value launches the child in
                 # its own session so TimeoutExpired kills the whole process group.
                 if timeout_s is None:
                     try:
+                        run_kwargs = {"input": stdin_script} if stdin_script is not None else {}
                         proc = subprocess.run(
                             exec_argv, cwd=str(cwd), env=exec_env, capture_output=True, text=True,
+                            **run_kwargs,
                         )
                     except OSError as exc:
                         if on_launch_error is not None:
@@ -1268,6 +1272,7 @@ def _run_verify_command(
                     returncode = proc.returncode
                 else:
                     try:
+                        popen_kwargs = {"stdin": subprocess.PIPE} if stdin_script is not None else {}
                         proc = subprocess.Popen(
                             exec_argv,
                             cwd=str(cwd),
@@ -1276,6 +1281,7 @@ def _run_verify_command(
                             stderr=subprocess.PIPE,
                             text=True,
                             start_new_session=True,
+                            **popen_kwargs,
                         )
                     except OSError as exc:
                         if on_launch_error is not None:
@@ -1283,7 +1289,10 @@ def _run_verify_command(
                         raise
                     with proc:
                         try:
-                            proc.communicate(timeout=timeout_s)
+                            if stdin_script is not None:
+                                proc.communicate(input=stdin_script, timeout=timeout_s)
+                            else:
+                                proc.communicate(timeout=timeout_s)
                         except subprocess.TimeoutExpired:
                             _kill_verifier_process_group(proc)
                             proc.wait()

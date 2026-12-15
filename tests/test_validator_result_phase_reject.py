@@ -39,8 +39,8 @@ def test_public_result_exit_and_verify_timeout_return_reject(tmp_path, monkeypat
         def __exit__(self, exc_type, exc, tb):
             return None
 
-        def communicate(self, timeout=None):
-            recorded.append({**self._kwargs, 'timeout': timeout})
+        def communicate(self, input=None, timeout=None):
+            recorded.append({**self._kwargs, 'input': input, 'timeout': timeout})
             return '', ''
 
     monkeypatch.setattr(skeleton.subprocess, 'Popen', _FakePopen)

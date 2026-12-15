@@ -409,6 +409,22 @@ def graded_compiler_servable(catalog_digest=None):
     return _resolve_graded_compiler_source(compiler) is not None
 
 
+# Linux MAX_ARG_STRLEN is 131_072 bytes per argument; half leaves 64 KiB of
+# headroom while keeping the short -c commands used by unit tests unchanged.
+_LINUX_ARG_STRLEN_SAFE_BYTES = 65_536
+
+
+def prepare_python_c_stdin_handoff(argv, *, max_arg_bytes=_LINUX_ARG_STRLEN_SAFE_BYTES):
+    """Move an oversized embedded Python -c source argument to standard input."""
+    if (len(argv) >= 5
+            and re.fullmatch(r'python(?:\d+(?:\.\d+)*[a-z]?)?',
+                             os.path.basename(str(argv[0])), re.IGNORECASE) is not None
+            and list(argv[1:4]) == ['-I', '-S', '-c']
+            and len(str(argv[4]).encode('utf-8')) >= max_arg_bytes):
+        return ([str(argv[0]), '-I', '-S', '-', *(str(x) for x in argv[5:])], str(argv[4]))
+    return list(argv), None
+
+
 def effective_command(config, *, catalog_digest=None):
     graded = 'candidate_argv' in config
     catalog = (_load_support_catalog_cached(catalog_digest, graded=True) if graded
