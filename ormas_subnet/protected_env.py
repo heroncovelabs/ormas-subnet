@@ -184,6 +184,18 @@ def read_relay_policy(text: str) -> tuple[str, str]:
     return relay_policy(data["provider"], data["models"], data["binding_salt"])
 
 
+def extract_relay_policy_from_env(env_text: str) -> tuple[str, str]:
+    """Saved (canonical policy JSON, digest) from a split env, keeping its binding salt."""
+    key = "ORMAS_PROTECTED_RELAY_POLICY_JSON"
+    values = [line.split("=", 1)[1] for line in env_text.splitlines()
+              if line.startswith(key + "=")]
+    if len(values) > 1:
+        raise ValueError(f"{key}: duplicate entry in env file")
+    if not values or not values[0]:
+        raise ValueError(f"{key}: missing from env file")
+    return read_relay_policy(values[0])
+
+
 def relay_credential(key: str, value: str) -> str:
     sealed_text(key, value)
     if not _CREDENTIAL.fullmatch(value):
