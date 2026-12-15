@@ -47,11 +47,12 @@ RELAY_ENDPOINTS = {
 _ENGY_MODELS = frozenset({
     "deepseek-v4.1-flash", "deepseek-v4-flash-0731", "qwen3.8-27b",
     "glm-5.3-flash", "glm-5.2", "glm-5.3", "kimi-k3", "kimi-k3.1-pro",
-    "ergo-1.0",
+    "ergo-1.0", "deepseek-v4.1-flash-1214",
 })
-# Separate ZDR approval identity; only the four authorized/probed ids.
+# Separate ZDR approval identity; only the authorized/probed ids.
 _ENGY_ZDR_MODELS = frozenset({
     "kimi-k3.1-pro", "glm-5.3", "deepseek-v4.1-flash", "qwen3.8-27b",
+    "deepseek-v4.1-flash-1214",
 })
 _FRONTIER_MODEL = re.compile(r"[a-z0-9][a-z0-9.\-]*")
 _HEX64 = re.compile(r"[0-9a-f]{64}")

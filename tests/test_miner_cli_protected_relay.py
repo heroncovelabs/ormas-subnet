@@ -16,6 +16,7 @@ ENGY = "engy_key_canary_0123456789"
 ENGY_MODELS = [
     "deepseek-v4.1-flash", "deepseek-v4-flash-0731", "qwen3.8-27b",
     "glm-5.3-flash", "glm-5.2", "glm-5.3", "kimi-k3", "kimi-k3.1-pro",
+    "deepseek-v4.1-flash-1214",
 ]
 DIGEST = "sha256:" + "a" * 64
 
@@ -245,7 +246,10 @@ def test_engy_legacy_saved_policy_cannot_overwrite_an_approved_digest(args, engy
     assert {name: (tmp_path / name).read_text() for name in originals} == originals
 
 
-ZDR_MODELS = ["kimi-k3.1-pro", "glm-5.3", "deepseek-v4.1-flash", "qwen3.8-27b"]
+ZDR_MODELS = [
+    "kimi-k3.1-pro", "glm-5.3", "deepseek-v4.1-flash", "qwen3.8-27b",
+    "deepseek-v4.1-flash-1214",
+]
 
 
 def test_engy_zdr_canonical_vector_and_approval_separation():
@@ -253,7 +257,7 @@ def test_engy_zdr_canonical_vector_and_approval_separation():
     assert json.loads(text)["provider"] == "engy-zdr"
     assert json.loads(text)["privacy_class"] == "zero_retention"
     assert json.loads(text)["models"] == sorted(ZDR_MODELS)
-    assert digest == "f83cdd7b2f70644ea7862cab07ebd266897b65418f779c78fda33b28410afef9"
+    assert digest == "a2254cb7f37b0601913e3bf31e3e26696a33b213fac788226fb520ee7d01b3df"
     assert protected_env.read_relay_policy(text) == (text, digest)
     assert protected_env.relay_policy("engy-zdr", list(reversed(ZDR_MODELS)), "cd" * 32) == (text, digest)
     assert protected_env.relay_policy("engy", ZDR_MODELS, "cd" * 32)[1] != digest
@@ -303,7 +307,7 @@ def test_engy_zdr_chat_only_metadata_does_not_change_policy_wire_or_digest():
     assert endpoints.get("unknown-adapter", frozenset()) == frozenset()
     text, digest = protected_env.relay_policy("engy-zdr", ZDR_MODELS, "cd" * 32)
     assert set(json.loads(text)) == {"schema", "provider", "privacy_class", "models", "binding_salt"}
-    assert digest == "f83cdd7b2f70644ea7862cab07ebd266897b65418f779c78fda33b28410afef9"
+    assert digest == "a2254cb7f37b0601913e3bf31e3e26696a33b213fac788226fb520ee7d01b3df"
     assert protected_env.read_relay_policy(text) == (text, digest)
 
 
