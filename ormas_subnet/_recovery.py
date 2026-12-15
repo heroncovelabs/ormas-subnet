@@ -57,6 +57,79 @@ def _sync_directory(path):
         os.close(fd)
 
 
+def summarize_recovery_journal(directory):
+    """Describe one recovery directory's journal for operators, read-only.
+
+    Never creates, modifies, chmods or deletes anything and never follows a
+    symlink. Every problem is reported as a fail-closed ``status`` with
+    ``safe=False`` instead of raising; only ``status == "ok"`` carries the
+    journal's ``state``, ``task_id`` and ``lease_id``.
+    """
+    path = Path(directory)
+    summary = {"directory": str(path), "journal": str(path / "pending.json"),
+               "status": "ok", "safe": False, "journal_exists": False,
+               "state": None, "task_id": None, "lease_id": None, "detail": None}
+
+    def failed(status, detail):
+        summary.update(status=status, detail=detail)
+        return summary
+
+    try:
+        directory_mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return failed("missing_directory", "recovery directory does not exist")
+    except OSError as exc:
+        return failed("unreadable_directory", type(exc).__name__)
+    if stat.S_ISLNK(directory_mode):
+        return failed("symlink_directory", "recovery directory is a symlink")
+    if not stat.S_ISDIR(directory_mode):
+        return failed("unsafe_directory", "recovery directory is not a directory")
+
+    try:
+        journal_mode = os.lstat(path / "pending.json").st_mode
+    except FileNotFoundError:
+        summary.update(status="no_journal", safe=True)
+        return summary
+    except OSError as exc:
+        return failed("unreadable_journal", type(exc).__name__)
+    summary["journal_exists"] = True
+    if stat.S_ISLNK(journal_mode):
+        return failed("symlink_journal", "recovery journal is a symlink")
+    if not stat.S_ISREG(journal_mode):
+        return failed("unsafe_journal", "recovery journal is not a regular file")
+
+    try:
+        fd = os.open(path / "pending.json", os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as source:
+            raw = source.read(1_048_577)
+    except OSError as exc:
+        return failed("unreadable_journal", type(exc).__name__)
+    if len(raw) > 1_048_576:
+        return failed("oversized_journal", "recovery journal exceeds its bound")
+    try:
+        envelope = json.loads(raw)
+    except (ValueError, RecursionError):
+        return failed("malformed_json", "recovery journal is not valid JSON")
+    if not isinstance(envelope, dict):
+        return failed("unexpected_type",
+                      f"recovery journal top level is {type(envelope).__name__}, not object")
+    body = envelope.get("record")
+    if not isinstance(body, dict):
+        return failed("corrupt_record", "recovery journal record is not an object")
+    try:
+        checksum_ok = envelope.get("sha256") == hashlib.sha256(_encoded(body)).hexdigest()
+    except (TypeError, ValueError):
+        checksum_ok = False
+    if not checksum_ok:
+        return failed("checksum_mismatch", "recovery journal checksum does not match its record")
+
+    summary["safe"] = True
+    for key, field in (("state", "stage"), ("task_id", "task_id"), ("lease_id", "lease_id")):
+        if isinstance(body.get(field), str):
+            summary[key] = body[field]
+    return summary
+
+
 class PublicRecovery:
     """Atomic, owner-private state bound to gateway, runner, task and lease."""
 
