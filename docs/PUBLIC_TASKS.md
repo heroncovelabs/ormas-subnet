@@ -1,10 +1,10 @@
 # Public tasks and supported environments
 
-SDK `v0.0.5+` supports Standard Verified and public-repository Standard Graded
+SDK `v0.0.5+` supports Standard Verified and public repo Standard Graded
 for qualified external miners admitted by Ormas. Installation, registration and
 polling are separate steps from tenant admission and exact catalog/profile
 qualification. The scoped external-miner opening covers bounded changes to
-public GitHub repositories. Private-repository Standard Graded requires separate
+public GitHub repositories. Private repo Standard Graded requires separate
 operator authorization.
 
 Protected Graded is invite-only Early Access on operator-managed AWS Nitro
@@ -55,9 +55,9 @@ For a Python CLI, a frozen check can use the supplied observation helper:
 from ormas_acceptance import run
 
 def test_normalized_name():
-    result = run(["python3", "cli.py", "  ALICE  "])
+    result = run(["python3", "cli.py", "  SAMPLE  "])
     assert result["returncode"] == 0
-    assert result["output"].strip() == "alice"
+    assert result["output"].strip() == "sample"
 ```
 
 Every failing case must fail at a plain assert (AssertionError). An exception,
@@ -139,7 +139,7 @@ enable them.
 A registration or heartbeat is not a qualification. The gateway must have an
 unexpired proof tied to the miner's credential, exact catalog and profile, and
 independently qualified checkers with available capacity. Current qualifications
-allow one assignment per actor. Standard Verified and public-repository Standard
+allow one assignment per actor. Standard Verified and public repo Standard
 Graded are available to qualified external miners after exact tenant admission.
 Standard Graded requires a current credential-bound qualification for Graded
 catalog `sha256:2b872a78f6e2c9110e5a757feb1d82c7900e206a3d601580a36c1e522cbf58e8`
@@ -172,8 +172,8 @@ a roadmap item.
 
 ## Repository access, publication and recovery
 
-For bounded-packet (public-profile) jobs, public-repository jobs clone anonymously;
-private-repository jobs use a per-job read credential for both miners and validators.
+For bounded-packet (public-profile) jobs, public repo jobs clone anonymously;
+private repo jobs use a per-job read credential for both miners and validators.
 They do not receive the client's saved GitHub write token. The miner uploads a
 bounded artifact to the gateway, which
 publishes the canonical result branch using the client's saved project access. The
@@ -212,7 +212,10 @@ A firm offer charges exactly
 `price_usd`; a limit offer states `estimate_usd` and `limit_usd`
 (`0 < estimate_usd <= limit_usd`) and charges exactly the miner's
 `settled_price_usd`, at or below `limit_usd`, after validator acceptance. Failed deliveries are unpaid.
-Legacy asks keep their firm-price settlement.
+Legacy `claim_task(ask_usd=...)` claims skip the window: the claim itself carries
+one firm price, the gateway answers with a lease or nothing, and the job settles at
+that price. The reference miner bids in offer windows only with `--offer-window`; see
+[Offer-window bidding versus legacy claims](INSTALL.md#offer-window-bidding-versus-legacy-claims).
 
 Estimate the expected cost of your usual recovery chain plus margin, and set the
 limit at your worst-case chain. Settle at actual metered chain cost plus margin within that ceiling; you bear any
@@ -226,5 +229,15 @@ public packet completes as `failed`. See
 Chain emissions are live under the published earned-delivery policy. See
 [the miner contract](CONTRACT.md#how-you-are-scored).
 
-Standard/Protected is the Ormas service level. Public/private repository is
-GitHub visibility; each service level has its own requirements.
+## Terms
+
+- **Standard / Protected** is the Ormas service level, sent in the queue envelope
+  as `service_level`: `standard` or `protected`. Each service level has its own
+  requirements.
+- **Public repo / private repo** is the GitHub visibility of the client's
+  repository, sent as `repository_visibility`: `public` or `private`. It is
+  independent of the service level.
+- **Verified / Graded** is the acceptance mode. A Graded job's work packet carries
+  `acceptance_level: "graded"` and a `graded_contract`; it uses the Graded catalog
+  and qualification described above and delivers to private gateway custody (see
+  [Graded artifact custody](protocol.md#graded-artifact-custody)).

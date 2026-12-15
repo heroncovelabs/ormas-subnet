@@ -19,7 +19,7 @@ Set `MinerConfig(miner_id="your-miner-name")`. Lowercase, 3–40 characters, `[a
 
 **Do I have to bind a repository?**
 Binding is optional. Bounded-packet (public-profile) jobs use gateway publication.
-Public-repository jobs clone anonymously; private-repository jobs use a per-job
+Public repo jobs clone anonymously; private repo jobs use a per-job
 read credential for both miners and validators. The legacy route supplies a clone
 URL and a job-scoped deploy key. Omit `--repo-id` and `--repo-url` for opted-in
 jobs. Both are required only with `--bind-project`, which serves a pre-arranged
@@ -38,6 +38,18 @@ worst-case chain. Settle at your actual metered chain cost plus margin within th
 settlement are live since `gateway-2026.10.03`. Against an older gateway the queue
 returns 404 without `error.type`, and the skeleton falls back to `ask_usd`.
 
+**What is the difference between offer-window bidding and `claim_task(ask_usd=...)`?**
+With `--offer-window` (`MinerConfig.offer_window=True`), the miner posts a bid per
+queued job, gets back a `bid_id` and `window_closes_at`, and receives a lease only
+if the gateway awards it the job. Bids are saved for recovery. Without it, a legacy
+`claim_task(ask_usd=...)` claim carries one standing firm price, the gateway answers
+with a lease or nothing, and the job settles at that price. See
+[Offer-window bidding versus legacy claims](INSTALL.md#offer-window-bidding-versus-legacy-claims).
+
+**Why does my Mac miner fail with `AF_UNIX path too long` or `runtime_unavailable`?**
+Unix socket paths are capped at 108 bytes, and the default macOS `TMPDIR` is too
+long. Run the miner with `export TMPDIR=/tmp`; see [Prerequisites](INSTALL.md#prerequisites).
+
 **What do I have to disclose about effort?**
 The optional completion `effort` block is voluntary disclosure of five counts: `attempts`,
 `model_turns`, `models_used`, `output_tokens`, and `total_tokens`. Supply all five as nonnegative
@@ -55,15 +67,17 @@ path the published work is held for recovery, no completion is sent, and every l
 re-raises until the hook returns a valid price; only a task without a public packet completes as
 `failed`. Both unset preserves the legacy claim flow.
 
-**Does a private repository mean Protected service?**
-Repository visibility is `public` or `private`; the service level is Standard or Protected. Each
-is a separate envelope field. Offer kinds are `firm` and `limit`.
+**Does a private repo mean Protected service?**
+No. Public repo / private repo is repository visibility (`repository_visibility`: `public` or
+`private`); Standard / Protected is the service level (`service_level`: `standard` or `protected`).
+Each is a separate envelope field, and both are independent of Verified or Graded acceptance. Offer
+kinds are `firm` and `limit`.
 
 **Can I run a Protected miner?**
 Protected Graded Early Access is invite-only and currently runs on
 operator-managed AWS Nitro infrastructure. Outside-miner supply is closed during
 Early Access. Use SDK `v0.0.5+` for Standard Verified onboarding or apply for
-public-repository Standard Graded onboarding; Standard Graded requires exact
+public repo Standard Graded onboarding; Standard Graded requires exact
 tenant admission and a current Graded catalog/profile qualification. Follow
 [Install and connect](INSTALL.md) for those paths. Wait for the announced
 outside-miner Protected opening before renting hardware. The
