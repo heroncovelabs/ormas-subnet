@@ -6,6 +6,7 @@ import getpass
 import json
 import os
 import platform
+import re
 from datetime import datetime
 import shutil
 import sys
@@ -28,6 +29,8 @@ from .protected_env import (
 
 DEFAULT_GATEWAY = "https://api.ormas.ai"
 _AUTH_PROBE_ID = "runr_000000000000"
+_CELL_BOUND = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]*=(?:0|[1-9][0-9]*)(?:\.[0-9]{1,2})?")
+_CELL_BOUNDS_EXAMPLE = "my-cell=25.00 other-cell=10.50"
 
 
 def _credentials_path() -> Path:
@@ -268,6 +271,15 @@ class _PrivateArgumentParser(argparse.ArgumentParser):
         super().error("invalid or missing arguments; see --help")
 
 
+def _validate_cell_bounds(text: str) -> None:
+    # Name the key and a fixed example only; the rejected value is never echoed.
+    entries = text.split()
+    if not entries or not all(_CELL_BOUND.fullmatch(entry) and float(entry.partition("=")[2]) > 0
+                              for entry in entries):
+        raise ValueError("ORMAS_CELL_BOUNDS: expected space-separated alias=amount entries with a "
+                         f"positive amount of up to 2 decimals, e.g. '{_CELL_BOUNDS_EXAMPLE}'")
+
+
 def _protected_env(args: argparse.Namespace) -> int:
     # This command deliberately uses only a file or saved credentials, never argv keys.
     saved = _read_credentials() if not args.token_file else {}
@@ -317,6 +329,8 @@ def _protected_env(args: argparse.Namespace) -> int:
         values["ORMAS_AUTHORIZATION_JSON"] = sealed_json("ORMAS_AUTHORIZATION_JSON", record)
     elif not args.cell_bounds or not args.approved_by:
         raise ValueError("ORMAS_CELL_BOUNDS: supply bounds and --approved-by or --authorization-file")
+    else:
+        _validate_cell_bounds(args.cell_bounds)
     relay = RELAY_PRESETS.get(args.relay)
     if not relay and (args.relay_model or args.provider_key_file) and not args.relay_policy_file:
         raise ValueError("ORMAS_PROTECTED_RELAY_POLICY_JSON: --relay-model/--provider-key-file need --relay")
@@ -584,7 +598,9 @@ def main(argv: list[str] | None = None) -> int:
             sub.add_argument("--miner-id", required=True)
             sub.add_argument("--runtime", choices=("development", "production"), required=True)
             sub.add_argument("--authorization-file", help="Expense authorization JSON object")
-            sub.add_argument("--cell-bounds", help="Approved cell expense bounds")
+            sub.add_argument("--cell-bounds", help=(
+                "Approved cell expense bounds as space-separated alias=amount entries; amount is "
+                f"positive with up to 2 decimals, no JSON or commas, e.g. '{_CELL_BOUNDS_EXAMPLE}'"))
             sub.add_argument("--approved-by", help="Authorization approver")
             sub.add_argument("--task-cells", action="append", required=True, help="Repeat for each task cell")
             sub.add_argument("--bind-project-id", required=True)
