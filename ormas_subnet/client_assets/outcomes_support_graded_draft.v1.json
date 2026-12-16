@@ -1,6 +1,6 @@
 {
   "schema_version": "outcomes.support-catalog.v1",
-  "revision": "draft-2026-12-06-5ab81d70-NOT-SERVED",
+  "revision": "draft-2026-12-14-847eb788-NOT-SERVED",
   "repository_visibility": [
     "public",
     "private"
@@ -157,7 +157,8 @@
         "disk_mib": 4096,
         "output_bytes": 1048576,
         "max_files": 10000,
-        "max_bytes": 67108864
+        "max_bytes": 67108864,
+        "source_max_bytes": 134217728
       },
       "verifier_class": "node-behavioral-v1",
       "build_system": "npm",
@@ -183,8 +184,185 @@
         "symlinks": false,
         "submodules": false
       }
+    },
+    {
+      "profile_id": "linux-node-pnpm-test-v1",
+      "status": "development",
+      "image": "node@sha256:48e4b67d85f87bd551df43704e24d252f56cc5f8e9718841aace50f19948f0f9",
+      "platform": "linux/amd64",
+      "os": "linux",
+      "arch": "x86_64",
+      "runtime": {
+        "kind": "node",
+        "version": "22.23.2"
+      },
+      "package_manager": {
+        "kind": "pnpm",
+        "version": "10.28.0"
+      },
+      "browser": null,
+      "lock_format": "pnpm-lock-v9",
+      "network": {
+        "install": "public-internet",
+        "verify": "none"
+      },
+      "workspace_mode": "oci-v1",
+      "system_packages": [],
+      "services": [],
+      "limits": {
+        "timeout_s": 600,
+        "cpus": 2,
+        "memory_mib": 4096,
+        "disk_mib": 4096,
+        "output_bytes": 1048576,
+        "max_files": 10000,
+        "max_bytes": 67108864,
+        "source_max_bytes": 134217728
+      },
+      "verifier_class": "node-behavioral-v1",
+      "build_system": "pnpm",
+      "installer_argv": [
+        "/bin/sh",
+        "-c",
+        "mkdir -p /work/.ormas-install /work/.ormas-store /work/.ormas-pnpm && cp /artifacts/package.json /artifacts/pnpm-lock.yaml /work/.ormas-install/ && cp -R /artifacts/pnpm-store/. /work/.ormas-store/ && tar -xzf /artifacts/pnpm.tgz -C /work/.ormas-pnpm && cd /work/.ormas-install && NPM_CONFIG_USERCONFIG=/artifacts/npmrc-user NPM_CONFIG_GLOBALCONFIG=/artifacts/npmrc-global NPM_CONFIG_REGISTRY=https://registry.npmjs.org COREPACK_ENABLE_NETWORK=0 node /work/.ormas-pnpm/package/bin/pnpm.cjs install --offline --frozen-lockfile --ignore-scripts --ignore-workspace --store-dir /work/.ormas-store --registry=https://registry.npmjs.org && if [ -d node_modules ]; then mv node_modules /work/node_modules; fi"
+      ],
+      "acceptance_mode": "external-driver-v1",
+      "supported_interfaces": [
+        "command-output"
+      ],
+      "publication": {
+        "protocol": "github-artifact-v1",
+        "max_changed_files": 100,
+        "timeout_s": 120,
+        "max_attempts": 2,
+        "max_api_calls": 220,
+        "body_receive_timeout_s": 30,
+        "max_recovery_api_calls": 4
+      },
+      "repository_features": {
+        "symlinks": false,
+        "submodules": false
+      }
+    },
+    {
+      "profile_id": "linux-go-test-v1",
+      "status": "development",
+      "image": "golang@sha256:e3f6547f673c938b5f12db74f18a76c619f4c424cdd2939a56fd8b49d18e169c",
+      "platform": "linux/amd64",
+      "os": "linux",
+      "arch": "x86_64",
+      "runtime": {
+        "kind": "go",
+        "version": "1.26.12"
+      },
+      "package_manager": {
+        "kind": "go",
+        "version": "1.26.12"
+      },
+      "browser": null,
+      "lock_format": "go-sum-v1",
+      "network": {
+        "install": "public-internet",
+        "verify": "none"
+      },
+      "workspace_mode": "oci-v1",
+      "system_packages": [],
+      "services": [],
+      "limits": {
+        "timeout_s": 600,
+        "cpus": 2,
+        "memory_mib": 4096,
+        "disk_mib": 4096,
+        "output_bytes": 1048576,
+        "max_files": 10000,
+        "max_bytes": 67108864,
+        "source_max_bytes": 134217728
+      },
+      "verifier_class": "go-behavioral-v1",
+      "build_system": "go",
+      "installer_argv": [
+        "/bin/sh",
+        "-c",
+        "rm -rf /work/.ormas-goproxy /work/.ormas-go-driver && mkdir -p /work/.ormas-goproxy /tmp/go-build /tmp/go && cp -R /artifacts/goproxy/. /work/.ormas-goproxy/ && GO111MODULE=off GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local GOCACHE=/tmp/go-build GOPATH=/tmp/go go build -trimpath -o /work/.ormas-go-driver /artifacts/go_driver.go"
+      ],
+      "acceptance_mode": "external-driver-v1",
+      "supported_interfaces": [
+        "command-output"
+      ],
+      "publication": {
+        "protocol": "github-artifact-v1",
+        "max_changed_files": 100,
+        "timeout_s": 120,
+        "max_attempts": 2,
+        "max_api_calls": 220,
+        "body_receive_timeout_s": 30,
+        "max_recovery_api_calls": 4
+      },
+      "repository_features": {
+        "symlinks": false,
+        "submodules": false
+      }
+    },
+    {
+      "profile_id": "linux-cargo-test-v1",
+      "status": "development",
+      "image": "rust@sha256:544d4010f765adba2f996d292a7c7e17ba6e980e9e55752568d861fa292bd601",
+      "platform": "linux/amd64",
+      "os": "linux",
+      "arch": "x86_64",
+      "runtime": {
+        "kind": "rust",
+        "version": "1.100.1"
+      },
+      "package_manager": {
+        "kind": "cargo",
+        "version": "1.100.1"
+      },
+      "browser": null,
+      "lock_format": "cargo-lock-v3",
+      "network": {
+        "install": "public-internet",
+        "verify": "none"
+      },
+      "workspace_mode": "oci-v1",
+      "system_packages": [],
+      "services": [],
+      "limits": {
+        "timeout_s": 600,
+        "cpus": 2,
+        "memory_mib": 4096,
+        "disk_mib": 4096,
+        "output_bytes": 1048576,
+        "max_files": 10000,
+        "max_bytes": 67108864,
+        "source_max_bytes": 134217728
+      },
+      "verifier_class": "rust-behavioral-v1",
+      "build_system": "cargo",
+      "installer_argv": [
+        "/bin/sh",
+        "-c",
+        "rm -rf /work/.ormas-cargo-vendor /work/.ormas-cargo-driver /work/.cargo /tmp/ormas-cargo-home /tmp/ormas-cargo-target && mkdir -p /work/.ormas-cargo-vendor /work/.cargo /tmp/ormas-cargo-home /tmp/ormas-cargo-target && cp -R /artifacts/cargo-vendor/. /work/.ormas-cargo-vendor/ && cp /artifacts/cargo_config.toml /work/.cargo/config.toml && rustc --edition=2021 -C opt-level=2 -C debuginfo=0 -o /work/.ormas-cargo-driver /artifacts/cargo_driver.rs"
+      ],
+      "acceptance_mode": "external-driver-v1",
+      "supported_interfaces": [
+        "command-output"
+      ],
+      "publication": {
+        "protocol": "github-artifact-v1",
+        "max_changed_files": 100,
+        "timeout_s": 120,
+        "max_attempts": 2,
+        "max_api_calls": 220,
+        "body_receive_timeout_s": 30,
+        "max_recovery_api_calls": 4
+      },
+      "repository_features": {
+        "symlinks": false,
+        "submodules": false
+      }
     }
   ],
-  "verifier_compiler_sha256": "5ab81d70cf2ee7b4410208a90174817d34553e45cbf6dacf3a1590a5e22e2596",
+  "verifier_compiler_sha256": "847eb788e80fd5ba806b4e73b1c09dd2bfdec338d3801f949b274d18bd4aa05a",
   "acceptance_level": "graded"
 }

@@ -28,6 +28,7 @@ import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit
 
@@ -42,6 +43,78 @@ class RuntimeRefusal(Exception):
 
 # Rootless daemons may start every container process with umask 0.
 UMASK_ARGV = ['/bin/sh', '-c', 'umask 022 && exec "$@"', 'ormas-umask']
+
+_EXTRACT_CHUNK_BYTES = 65536
+_EXTRACTION_MEMBERS_PER_SOURCE_FILE = 16
+
+
+class _ExtractionBudget:
+    """Job-wide aggregate byte/member cap for every dependency archive."""
+
+    def __init__(self, cfg=None):
+        limits = cfg.get('limits') if isinstance(cfg, dict) else None
+        if not isinstance(limits, dict):
+            limits = {}
+        disk_mib = limits.get('disk_mib', 4096)
+        max_files = limits.get('max_files', 10000)
+        if type(disk_mib) is not int or disk_mib < 1:
+            disk_mib = 4096
+        if type(max_files) is not int or max_files < 1:
+            max_files = 10000
+        self.byte_cap = disk_mib * 1024 * 1024
+        self.member_cap = max_files * _EXTRACTION_MEMBERS_PER_SOURCE_FILE
+        self.bytes_used = 0
+        self.members_used = 0
+
+    def reserve(self, size, members=1):
+        if (type(size) is not int or type(members) is not int
+                or size < 0 or members < 0
+                or self.bytes_used + size > self.byte_cap
+                or self.members_used + members > self.member_cap):
+            raise RuntimeRefusal('extraction_budget_exceeded')
+        self.bytes_used += size
+        self.members_used += members
+
+
+def _stream_member(source, destination, *, size, budget, refusal, algorithm='sha256'):
+    """Hash/copy one archive member in bounded chunks under the job budget."""
+    if type(size) is not int or size < 0:
+        raise RuntimeRefusal(refusal)
+    budget.reserve(size, 1)
+    digest = hashlib.new(algorithm)
+    total = 0
+    try:
+        while total < size:
+            chunk = source.read(min(_EXTRACT_CHUNK_BYTES, size - total)) if source is not None else b''
+            if not chunk:
+                break
+            total += len(chunk)
+            digest.update(chunk)
+            if destination is not None:
+                destination.write(chunk)
+        if total != size:
+            raise RuntimeRefusal(refusal)
+        if source is not None and source.read(1):
+            raise RuntimeRefusal(refusal)
+    except RuntimeRefusal:
+        raise
+    except Exception:
+        raise RuntimeRefusal(refusal) from None
+    return digest.hexdigest()
+
+
+def _temporary_member(directory):
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix='.ormas-member-', dir=str(directory))
+    return fd, Path(name)
+
+
+def _commit_member(temporary, target, mode):
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(temporary, mode)
+    os.replace(temporary, target)
 
 
 # These helpers live in the client-owned driver, never in the candidate. The
@@ -157,7 +230,9 @@ exports.run = (argv, timeout_s = 30) => new Promise((resolve, reject) => {
 '''
 
 # --- graded plain-command mode: begin node-driver ---
-_NODE_STRUCTURED_KINDS = frozenset({'node-junit', 'vitest-junit', 'tsc-noemit'})
+_NODE_STRUCTURED_KINDS = frozenset({'node-junit', 'vitest-junit', 'tsc-noemit', 'jest-json'})
+_GO_STRUCTURED_KINDS = frozenset({'go-json'})
+_CARGO_STRUCTURED_KINDS = frozenset({'cargo-json'})
 
 CANDIDATE_NODE_DRIVER = r'''"use strict";
 const fs = require("node:fs");
@@ -174,7 +249,7 @@ function execute(spec, timeout_s, cap) {
   return new Promise((resolve, reject) => {
     if (!spec || !Array.isArray(spec.argv) || !spec.argv.length ||
         !spec.argv.every(value => typeof value === "string" && value.length > 0) ||
-        !["node-junit", "vitest-junit", "tsc-noemit"].includes(spec.kind) ||
+        !["node-junit", "vitest-junit", "tsc-noemit", "jest-json"].includes(spec.kind) ||
         typeof spec.report_path !== "string" || !Number.isInteger(timeout_s) ||
         !Number.isInteger(cap) || timeout_s < 1 || cap < 1) {
       reject(new Error("invalid_candidate_driver_request"));
@@ -219,7 +294,7 @@ function execute(spec, timeout_s, cap) {
       if (!abnormal) {
         try {
           if (spec.kind === "node-junit") report = output;
-          if (spec.kind === "vitest-junit") {
+          if (spec.kind === "vitest-junit" || spec.kind === "jest-json") {
             const stat = fs.lstatSync(spec.report_path);
             if (!stat.isFile()) throw new Error("candidate_report_not_regular_file");
             if (stat.size > cap) {
@@ -282,6 +357,12 @@ def _node_result_report(kind, raw, *, allow_missing=False):
             raise RuntimeRefusal('structured_test_report_missing')
         return None, payload
     return payload['report'].encode(), payload
+
+
+def _go_result_report(kind, raw, *, allow_missing=False):
+    if kind != 'go-json':
+        raise RuntimeRefusal('structured_test_report_missing')
+    return _node_result_report(kind, raw, allow_missing=allow_missing)
 
 # --- graded plain-command mode: end node-driver ---
 
@@ -492,14 +573,69 @@ for cleanup_root in (*external,scratch):
         shutil.rmtree(cleanup_root,ignore_errors=True)
 '''
 # served: _CLEANUP_GUARD = r'''
-# served: import json,os,shutil,subprocess,sys,time
-# served: parent,seconds,scratch,containers,volumes=json.loads(sys.argv[1])
+# served: import json,os,shutil,stat,subprocess,sys,time
+# served: payload=json.loads(sys.argv[1])
+# served: parent,seconds,scratch,containers,volumes=payload[:5]
+# served: docker_pin=payload[5] if len(payload)>5 else None
+# served: 
+# served: def _check_pin(pin):
+# served:     parts,uid,pdev,pino,sdev,sino=pin
+# served:     flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|getattr(os,'O_CLOEXEC',0)
+# served:     dfd=None
+# served:     try:
+# served:         dfd=os.open('/',os.O_RDONLY|os.O_DIRECTORY|getattr(os,'O_CLOEXEC',0))
+# served:         for component in parts[:-1]:
+# served:             child=os.open(component,flags,dir_fd=dfd)
+# served:             os.close(dfd)
+# served:             dfd=child
+# served:         info=os.fstat(dfd)
+# served:         if (info.st_dev,info.st_ino)!=(pdev,pino):
+# served:             return False
+# served:         info=os.stat(parts[-1],dir_fd=dfd,follow_symlinks=False)
+# served:         return (stat.S_ISSOCK(info.st_mode) and info.st_uid==uid
+# served:                 and (info.st_dev,info.st_ino)==(sdev,sino))
+# served:     except OSError:
+# served:         return False
+# served:     finally:
+# served:         if dfd is not None:
+# served:             try: os.close(dfd)
+# served:             except OSError: pass
+# served: 
+# served: pinned_fd=None
+# served: if docker_pin is not None and hasattr(os,'O_PATH'):
+# served:     parts,uid,pdev,pino,sdev,sino=docker_pin
+# served:     dfd=None
+# served:     candidate=None
+# served:     try:
+# served:         if _check_pin(docker_pin):
+# served:             dfd=os.open('/',os.O_RDONLY|os.O_DIRECTORY|getattr(os,'O_CLOEXEC',0))
+# served:             for component in parts[:-1]:
+# served:                 child=os.open(component,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|getattr(os,'O_CLOEXEC',0),dir_fd=dfd)
+# served:                 os.close(dfd)
+# served:                 dfd=child
+# served:             candidate=os.open(parts[-1],os.O_PATH|os.O_NOFOLLOW|getattr(os,'O_CLOEXEC',0),dir_fd=dfd)
+# served:             info=os.fstat(candidate)
+# served:             if (stat.S_ISSOCK(info.st_mode) and info.st_uid==uid
+# served:                     and (info.st_dev,info.st_ino)==(sdev,sino)):
+# served:                 pinned_fd=candidate
+# served:                 candidate=None
+# served:     except OSError:
+# served:         pass
+# served:     finally:
+# served:         if candidate is not None:
+# served:             try: os.close(candidate)
+# served:             except OSError: pass
+# served:         if dfd is not None:
+# served:             try: os.close(dfd)
+# served:             except OSError: pass
 # served: deadline=time.monotonic()+seconds
 # served: while time.monotonic()<deadline:
 # served:     try: os.kill(parent,0)
 # served:     except ProcessLookupError: break
 # served:     time.sleep(.2)
 # served: for argv in (['docker','rm','-f',*containers],['docker','volume','rm',*volumes]):
+# served:     if docker_pin is not None and not _check_pin(docker_pin):
+# served:         break
 # served:     try: subprocess.run(argv,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15)
 # served:     except (OSError,subprocess.TimeoutExpired): pass
 # served: if os.path.isdir(scratch):
@@ -507,6 +643,9 @@ for cleanup_root in (*external,scratch):
 # served:         try: os.chmod(root,0o700)
 # served:         except OSError: pass
 # served:     shutil.rmtree(scratch,ignore_errors=True)
+# served: if pinned_fd is not None:
+# served:     try: os.close(pinned_fd)
+# served:     except OSError: pass
 # served: '''
 # --- graded plain-command mode: end cleanup-guard ---
 
@@ -688,10 +827,16 @@ def acceptance_projection(candidate, destination, cfg):
         target.chmod(0o400)
 
 
-def structured_test_argv(cfg, candidate, report_path):
+def structured_test_argv(cfg, candidate, report_path, _pnpm=True):
     """Keep the client's named tests; force a supported harness and its reporter."""
     argv = list(cfg['argv'])
     profile = cfg['profile_id']
+    if profile == 'linux-cargo-test-v1':
+        return _cargo_structured_test_argv(cfg, candidate, report_path)
+    if profile == 'linux-go-test-v1':
+        return _go_structured_test_argv(cfg, candidate, report_path)
+    if _pnpm and profile == 'linux-node-pnpm-test-v1':
+        return _pnpm_structured_test_argv(cfg, candidate, report_path)
     if argv[:2] in (['npm', 'test'], ['npm', 'run']) or argv[0] == 'npx':
         if argv[:2] == ['npm', 'test']:
             extra = argv[2:]
@@ -700,11 +845,22 @@ def structured_test_argv(cfg, candidate, report_path):
         elif argv[:3] == ['npx', 'playwright', 'test']:
             extra = argv[3:]
             argv = ['playwright', 'test']
+        elif profile == 'linux-node-pnpm-test-v1' and (
+                argv[:3] in (['npx', 'vitest', 'run'], ['npx', 'tsc', '--noEmit'])
+                or argv[:4] in (['npx', '--no-install', 'vitest', 'run'],
+                                ['npx', '--no-install', 'tsc', '--noEmit'])
+                or argv[:2] == ['npx', 'jest']
+                or argv[:3] in (['npx', 'tsx', '--test'], ['npx', '--no-install', 'jest'])
+                or argv[:4] == ['npx', '--no-install', 'tsx', '--test']):
+            extra = []
         # --- graded plain-command mode: begin node-npx-argv ---
         elif profile == 'linux-node-test-v1' and (
                 argv[:3] in (['npx', 'vitest', 'run'], ['npx', 'tsc', '--noEmit'])
                 or argv[:4] in (['npx', '--no-install', 'vitest', 'run'],
-                                ['npx', '--no-install', 'tsc', '--noEmit'])):
+                                ['npx', '--no-install', 'tsc', '--noEmit'])
+                or argv[:2] == ['npx', 'jest']
+                or argv[:3] in (['npx', 'tsx', '--test'], ['npx', '--no-install', 'jest'])
+                or argv[:4] == ['npx', '--no-install', 'tsx', '--test']):
             extra = []
         # --- graded plain-command mode: end node-npx-argv ---
         else:
@@ -714,9 +870,7 @@ def structured_test_argv(cfg, candidate, report_path):
             script = manifest.get('scripts', {}).get('test')
             if not isinstance(script, str):
                 raise RuntimeRefusal('test_script_required')
-            # --- graded plain-command mode: begin node-npm-script ---
-            # served: argv = shlex.split(script)
-            if profile == 'linux-node-test-v1':
+            if profile in {'linux-node-test-v1', 'linux-node-pnpm-test-v1'}:
                 if re.search(r'&&|\|\||[;|&<>`\r\n]|\$\(|\$\{', script):
                     raise RuntimeRefusal('unsupported_profile_command')
                 try:
@@ -725,7 +879,6 @@ def structured_test_argv(cfg, candidate, report_path):
                     raise RuntimeRefusal('unsupported_profile_command') from None
             else:
                 argv = shlex.split(script)
-            # --- graded plain-command mode: end node-npm-script ---
         argv += extra[1:] if extra[:1] == ['--'] else extra
     # --- graded plain-command mode: begin pytest-argv ---
     # served: if profile in {'linux-python-pytest-v1', 'linux-python-pytest-git-v1'} and argv[:3] == ['/work/.venv/bin/python', '-m', 'pytest']:
@@ -748,8 +901,70 @@ def structured_test_argv(cfg, candidate, report_path):
             i += 1
         return ['/work/.venv/bin/python', '-m', 'pytest', '-q', '-p', 'no:cacheprovider',
                 '--junitxml=' + report_path, '-o', 'junit_family=xunit2'] + _test_paths(selectors), 'junit-file'
-    if profile == 'linux-node-test-v1' and argv[:2] == ['node', '--test']:
+    if profile in {'linux-node-test-v1', 'linux-node-pnpm-test-v1'} and argv[:2] == ['node', '--test']:
         return ['node', '--test', '--test-reporter=junit'] + _test_paths(argv[2:]), 'node-junit'
+    if profile == 'linux-node-pnpm-test-v1':
+        vitest_prefixes = (
+            ['vitest', 'run'], ['npx', 'vitest', 'run'],
+            ['npx', '--no-install', 'vitest', 'run'],
+            ['./node_modules/.bin/vitest', 'run'],
+            ['node', 'node_modules/vitest/vitest.mjs', 'run'],
+        )
+        selectors = None
+        for prefix in vitest_prefixes:
+            if argv[:len(prefix)] == prefix:
+                selectors = argv[len(prefix):]
+                break
+        if selectors is not None:
+            safe_flags = {'--silent', '--bail', '--run'}
+            if any(arg.startswith('-') and arg not in safe_flags for arg in selectors):
+                raise RuntimeRefusal('unsupported_vitest_option')
+            selectors = [arg for arg in selectors if arg not in safe_flags]
+            return ['node', 'node_modules/vitest/vitest.mjs', 'run', '--reporter=junit',
+                    '--outputFile=' + report_path] + _test_paths(selectors), 'vitest-junit'
+        tsc_prefixes = (
+            ['tsc', '--noEmit'], ['npx', 'tsc', '--noEmit'],
+            ['npx', '--no-install', 'tsc', '--noEmit'],
+            ['./node_modules/.bin/tsc', '--noEmit'],
+            ['node', 'node_modules/typescript/bin/tsc', '--noEmit'],
+        )
+        for prefix in tsc_prefixes:
+            if argv[:len(prefix)] == prefix:
+                args = argv[len(prefix):]
+                if not args:
+                    project = []
+                elif (len(args) == 2 and args[0] in {'-p', '--project'}
+                      and args[1] and not args[1].startswith(('/', '~', '-'))
+                      and '\\' not in args[1]
+                      and '..' not in args[1].split('/')):
+                    project = args
+                else:
+                    raise RuntimeRefusal('unsupported_tsc_option')
+                return ['node', 'node_modules/typescript/bin/tsc', '--noEmit',
+                        '--pretty', 'false', *project], 'tsc-noemit'
+        jest_prefixes = (
+            ['jest'], ['npx', 'jest'], ['npx', '--no-install', 'jest'],
+            ['./node_modules/.bin/jest'], ['node_modules/.bin/jest'],
+            ['node', 'node_modules/jest/bin/jest.js'],
+        )
+        for prefix in jest_prefixes:
+            if argv[:len(prefix)] == prefix:
+                selectors = argv[len(prefix):]
+                if any(arg.startswith('-') for arg in selectors):
+                    raise RuntimeRefusal('unsupported_jest_option')
+                return ['node', 'node_modules/jest/bin/jest.js', '--json',
+                        '--outputFile=' + report_path, '--runInBand'] + _test_paths(selectors), 'jest-json'
+        tsx_prefixes = (
+            ['tsx', '--test'], ['npx', 'tsx', '--test'],
+            ['npx', '--no-install', 'tsx', '--test'],
+            ['node', '--import', 'tsx', '--test'],
+        )
+        for prefix in tsx_prefixes:
+            if argv[:len(prefix)] == prefix:
+                selectors = argv[len(prefix):]
+                if any(arg.startswith('-') for arg in selectors):
+                    raise RuntimeRefusal('unsupported_tsx_option')
+                return ['node', '--import', 'tsx', '--test', '--test-reporter=junit'] + _test_paths(selectors), 'node-junit'
     # --- graded plain-command mode: begin node-argv ---
     if profile == 'linux-node-test-v1':
         vitest_prefixes = (
@@ -790,6 +1005,29 @@ def structured_test_argv(cfg, candidate, report_path):
                     raise RuntimeRefusal('unsupported_tsc_option')
                 return ['node', 'node_modules/typescript/bin/tsc', '--noEmit',
                         '--pretty', 'false', *project], 'tsc-noemit'
+        jest_prefixes = (
+            ['jest'], ['npx', 'jest'], ['npx', '--no-install', 'jest'],
+            ['./node_modules/.bin/jest'], ['node_modules/.bin/jest'],
+            ['node', 'node_modules/jest/bin/jest.js'],
+        )
+        for prefix in jest_prefixes:
+            if argv[:len(prefix)] == prefix:
+                selectors = argv[len(prefix):]
+                if any(arg.startswith('-') for arg in selectors):
+                    raise RuntimeRefusal('unsupported_jest_option')
+                return ['node', 'node_modules/jest/bin/jest.js', '--json',
+                        '--outputFile=' + report_path, '--runInBand'] + _test_paths(selectors), 'jest-json'
+        tsx_prefixes = (
+            ['tsx', '--test'], ['npx', 'tsx', '--test'],
+            ['npx', '--no-install', 'tsx', '--test'],
+            ['node', '--import', 'tsx', '--test'],
+        )
+        for prefix in tsx_prefixes:
+            if argv[:len(prefix)] == prefix:
+                selectors = argv[len(prefix):]
+                if any(arg.startswith('-') for arg in selectors):
+                    raise RuntimeRefusal('unsupported_tsx_option')
+                return ['node', '--import', 'tsx', '--test', '--test-reporter=junit'] + _test_paths(selectors), 'node-junit'
     # --- graded plain-command mode: end node-argv ---
     if profile in {'linux-node-browser-v1', 'linux-node-browser-http-v1'}:
         if argv[:2] == ['playwright', 'test']:
@@ -818,7 +1056,7 @@ def _test_paths(args):
 def structured_result(kind, raw):
     """Return pass/assertion/setup from actual case records; ignore captured output."""
     # --- graded plain-command mode: begin node-result-kind ---
-    # served: if kind in {'junit-file', 'node-junit'}:
+    # served: if kind in {'junit-file', 'node-junit', 'vitest-junit'}:
     if kind in {'junit-file', 'node-junit', 'vitest-junit'}:
     # --- graded plain-command mode: end node-result-kind ---
         if b'<!DOCTYPE' in raw or b'<!ENTITY' in raw:
@@ -829,7 +1067,12 @@ def structured_result(kind, raw):
             return 'setup'
         cases = list(root.iter('testcase'))
         # --- graded plain-command mode: begin junit-skips ---
-        # served: if not cases or list(root.iter('error')) or list(root.iter('skipped')):
+        # served: if not cases or list(root.iter('error')):
+            # served: return 'setup'
+        # served: if kind in {'junit-file', 'node-junit'} and list(root.iter('skipped')):
+            # served: return 'setup'
+        # served: executed = [c for c in cases if c.find('skipped') is None]
+        # served: if not executed:
             # served: return 'setup'
         if not cases or list(root.iter('error')):
             return 'setup'
@@ -847,14 +1090,45 @@ def structured_result(kind, raw):
                 genuine = all(f.get('message', '').startswith(('assert ', 'AssertionError', 'Failed: '))
                               or f.get('message') == 'Failed' for f in failures)
                 # --- graded plain-command mode: end junit-failures ---
+            # --- graded plain-command mode: begin node-failure-classification ---
+            # served: elif kind == 'vitest-junit':
+            # served:     genuine = True
+            # served: else:
+            # served:     genuine = all('ERR_ASSERTION' in ''.join(f.itertext()) for f in failures)
             else:
-                # --- graded plain-command mode: begin node-failure-classification ---
-                # served: genuine = all('ERR_ASSERTION' in ''.join(f.itertext()) for f in failures)
                 genuine = True
-                # --- graded plain-command mode: end node-failure-classification ---
+            # --- graded plain-command mode: end node-failure-classification ---
             return 'assertion' if genuine else 'setup'
         return 'pass' if any(c.find('skipped') is None for c in cases) else 'setup'
     # --- graded plain-command mode: begin node-tsc-results ---
+    # served: if kind == 'tsc-noemit':
+    # served:     try:
+    # served:         text = raw.decode('utf-8') if isinstance(raw, bytes) else raw
+    # served:         if not isinstance(text, str):
+    # served:             return 'setup'
+    # served:         payload = json.loads(text)
+    # served:     except (ValueError, TypeError, UnicodeError):
+    # served:         payload = None
+    # served:     if isinstance(payload, dict):
+    # served:         if (not {'returncode', 'stdout', 'stderr'} <= set(payload)
+    # served:                 or type(payload.get('returncode')) is not int
+    # served:                 or not isinstance(payload.get('stdout'), str)
+    # served:                 or not isinstance(payload.get('stderr'), str)):
+    # served:             return 'setup'
+    # served:         output = re.sub(r'\x1b\[[0-9;]*m', '', payload['stdout'] + '\n' + payload['stderr'])
+    # served:         if payload['returncode'] == 0:
+    # served:             return 'pass' if not re.search(r'\berror TS\d+:', output) else 'setup'
+    # served:         if payload['returncode'] not in {1, 2}:
+    # served:             return 'setup'
+    # served:         text = output
+    # served:     else:
+    # served:         text = raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else raw
+    # served:     text = re.sub(r'\x1b\[[0-9;]*m', '', text)
+    # served:     diagnostics = re.search(r'\berror TS\d+:', text) is not None
+    # served:     fatal = re.search(r'\bTS(?:5058|5083|6053)\b|Cannot find module|ENOENT', text) is not None
+    # served:     if fatal:
+    # served:         return 'setup'
+    # served:     return 'assertion' if diagnostics else 'pass'
     if kind == 'tsc-noemit':
         try:
             payload = json.loads(raw)
@@ -874,6 +1148,29 @@ def structured_result(kind, raw):
         except (ValueError, TypeError, AttributeError):
             return 'setup'
     # --- graded plain-command mode: end node-tsc-results ---
+    if kind == 'jest-json':
+        try:
+            report = json.loads(raw)
+            if not isinstance(report, dict):
+                return 'setup'
+            suites = report.get('testResults')
+            if not isinstance(suites, list) or not suites:
+                return 'setup'
+            assertions = []
+            for suite in suites:
+                if not isinstance(suite, dict) or not isinstance(suite.get('assertionResults'), list):
+                    return 'setup'
+                assertions.extend(suite['assertionResults'])
+            statuses = [row.get('status') for row in assertions if isinstance(row, dict)]
+            if (not assertions or len(statuses) != len(assertions)
+                    or any(status not in {'passed', 'failed', 'pending', 'todo', 'disabled'}
+                           for status in statuses)):
+                return 'setup'
+            if 'failed' in statuses:
+                return 'assertion'
+            return 'pass' if 'passed' in statuses else 'setup'
+        except (ValueError, TypeError, AttributeError):
+            return 'setup'
     if kind == 'playwright-json':
         try:
             report = json.loads(raw)
@@ -901,11 +1198,21 @@ def structured_result(kind, raw):
             return 'assertion'
         except (ValueError, AttributeError, TypeError):
             return 'setup'
+    if kind == 'cargo-json':
+        return _cargo_structured_result(raw)
+    if kind == 'go-json':
+        return _go_structured_result(raw)
     return 'setup'
 
 
 def dependency_spec(profile_id, locks):
     """Closed artifact declarations. No resolver, scripts, URLs or config from a project."""
+    if profile_id == 'linux-cargo-test-v1':
+        return _cargo_dependency_spec(locks)
+    if profile_id == 'linux-go-test-v1':
+        return _go_dependency_spec(locks)
+    if profile_id == 'linux-node-pnpm-test-v1':
+        return _pnpm_dependency_spec(locks)
     if profile_id == 'linux-python-stdlib-v1':
         if locks:
             raise RuntimeRefusal('unexpected_dependency_locks')
@@ -1426,18 +1733,32 @@ def fetch_dependencies(cfg, candidate, artifacts, deadline, mounted=()):
     budget = min(1024 * 1024 * 1024, cfg['limits']['disk_mib'] * 1024 * 1024 // 4)
     cache_dir = _package_cache_dir(candidate, artifacts, mounted)
     session = _DownloadSession()
+    extraction = _ExtractionBudget(cfg)
     try:
         return _fetch_dependencies(cfg, spec, clean_manifest, raw_locks, artifacts, deadline, budget, session,
-                                   cache_dir)
+                                   cache_dir, candidate=candidate, extraction=extraction)
     finally:
         session.close()
 
 
 def _fetch_dependencies(cfg, spec, clean_manifest, raw_locks, artifacts, deadline, budget, session,
-                        cache_dir=_PACKAGE_CACHE_UNSET):
+                        cache_dir=_PACKAGE_CACHE_UNSET, candidate=None, extraction=None):
+    extraction = extraction if extraction is not None else _ExtractionBudget(cfg)
     used = 0
     if cache_dir is _PACKAGE_CACHE_UNSET:
         cache_dir = _package_cache_dir(None, artifacts)
+    if cfg['profile_id'] == 'linux-cargo-test-v1':
+        return _cargo_fetch_dependencies(
+            cfg, spec, clean_manifest, raw_locks, artifacts, deadline, budget, session,
+            candidate=candidate, extraction=extraction)
+    if cfg['profile_id'] == 'linux-go-test-v1':
+        return _go_fetch_dependencies(
+            cfg, spec, clean_manifest, raw_locks, artifacts, deadline, budget, session,
+            extraction=extraction)
+    if cfg['profile_id'] == 'linux-node-pnpm-test-v1':
+        return _pnpm_fetch_dependencies(
+            cfg, spec, clean_manifest, raw_locks, artifacts, deadline, budget, session,
+            extraction=extraction)
     # --- graded plain-command mode: begin pytest-downloads ---
     # served: if cfg['profile_id'] in {'linux-python-pytest-v1', 'linux-python-pytest-git-v1'}:
     if cfg['profile_id'] in _PYTEST_PROFILE_IDS:
@@ -1490,6 +1811,12 @@ def _fetch_dependencies(cfg, spec, clean_manifest, raw_locks, artifacts, deadlin
 def installer_argv(profile_id):
     if profile_id == 'linux-python-stdlib-v1':
         return []
+    if profile_id == 'linux-cargo-test-v1':
+        return ['/bin/sh', '-c', 'rm -rf /work/.ormas-cargo-vendor /work/.ormas-cargo-driver /work/.cargo /tmp/ormas-cargo-home /tmp/ormas-cargo-target && mkdir -p /work/.ormas-cargo-vendor /work/.cargo /tmp/ormas-cargo-home /tmp/ormas-cargo-target && cp -R /artifacts/cargo-vendor/. /work/.ormas-cargo-vendor/ && cp /artifacts/cargo_config.toml /work/.cargo/config.toml && rustc --edition=2021 -C opt-level=2 -C debuginfo=0 -o /work/.ormas-cargo-driver /artifacts/cargo_driver.rs']
+    if profile_id == 'linux-go-test-v1':
+        return ['/bin/sh', '-c', 'rm -rf /work/.ormas-goproxy /work/.ormas-go-driver && mkdir -p /work/.ormas-goproxy /tmp/go-build /tmp/go && cp -R /artifacts/goproxy/. /work/.ormas-goproxy/ && GO111MODULE=off GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local GOCACHE=/tmp/go-build GOPATH=/tmp/go go build -trimpath -o /work/.ormas-go-driver /artifacts/go_driver.go']
+    if profile_id == 'linux-node-pnpm-test-v1':
+        return ['/bin/sh', '-c', 'mkdir -p /work/.ormas-install /work/.ormas-store /work/.ormas-pnpm && cp /artifacts/package.json /artifacts/pnpm-lock.yaml /work/.ormas-install/ && cp -R /artifacts/pnpm-store/. /work/.ormas-store/ && tar -xzf /artifacts/pnpm.tgz -C /work/.ormas-pnpm && cd /work/.ormas-install && NPM_CONFIG_USERCONFIG=/artifacts/npmrc-user NPM_CONFIG_GLOBALCONFIG=/artifacts/npmrc-global NPM_CONFIG_REGISTRY=https://registry.npmjs.org COREPACK_ENABLE_NETWORK=0 node /work/.ormas-pnpm/package/bin/pnpm.cjs install --offline --frozen-lockfile --ignore-scripts --ignore-workspace --store-dir /work/.ormas-store --registry=https://registry.npmjs.org && if [ -d node_modules ]; then mv node_modules /work/node_modules; fi']
     # --- graded plain-command mode: begin pytest-installer ---
     # served: if profile_id in {'linux-python-pytest-v1', 'linux-python-pytest-git-v1'}:
     if profile_id in _PYTEST_PROFILE_IDS:
@@ -1775,7 +2102,7 @@ def _validate_config(cfg):
     if 'service' in cfg:
         validate_service(cfg['service'])
     if not isinstance(cfg["image"], str) or not re.fullmatch(
-            r"(?:python|node|mcr\.microsoft\.com/playwright)@sha256:[0-9a-f]{64}", cfg["image"]):
+            r"(?:python|node|golang|rust|mcr\.microsoft\.com/playwright)@sha256:[0-9a-f]{64}", cfg["image"]):
         raise RuntimeRefusal("invalid_runtime_image")
     if cfg["platform"] != "linux/amd64":
         raise RuntimeRefusal("unsupported_runtime_platform")
@@ -1784,8 +2111,11 @@ def _validate_config(cfg):
               "output_bytes": 1048576, "max_files": 10000, "max_bytes": 67108864}
     if isinstance(limits, dict) and 'source_max_bytes' in limits:
         # --- graded plain-command mode: begin pytest-source-limit ---
-        # served: if cfg.get('profile_id') not in {'linux-python-pytest-v1', 'linux-python-pytest-git-v1'}:
-        if cfg.get('profile_id') not in _PYTEST_PROFILE_IDS:
+        # served: if cfg.get('profile_id') not in {'linux-python-pytest-v1', 'linux-python-pytest-git-v1',
+# served:                                        'linux-node-test-v1', 'linux-node-pnpm-test-v1',
+# served:                                        'linux-go-test-v1', 'linux-cargo-test-v1'}:
+        if cfg.get('profile_id') not in _PYTEST_PROFILE_IDS | {
+                'linux-node-test-v1', 'linux-node-pnpm-test-v1', 'linux-go-test-v1', 'linux-cargo-test-v1'}:
         # --- graded plain-command mode: end pytest-source-limit ---
             raise RuntimeRefusal('invalid_runtime_limits')
         bounds['source_max_bytes'] = 134217728
@@ -1803,7 +2133,8 @@ def _validate_config(cfg):
     # --- graded plain-command mode: begin candidate-validation ---
     if 'candidate_argv' in cfg:
         argv = cfg['candidate_argv']
-        if (cfg['profile_id'] != 'linux-node-test-v1'
+        if (cfg['profile_id'] not in {'linux-node-test-v1', 'linux-node-pnpm-test-v1',
+                                      'linux-go-test-v1', 'linux-cargo-test-v1'}
                 and (cfg['profile_id'] not in _PYTEST_PROFILE_IDS or argv != cfg['argv']
                 or argv[:3] != ['/work/.venv/bin/python', '-m', 'pytest']
                 or len(argv) > 128
@@ -1812,15 +2143,22 @@ def _validate_config(cfg):
             raise RuntimeRefusal('invalid_candidate_argv')
     # --- graded plain-command mode: end candidate-validation ---
     # --- graded plain-command mode: begin node-candidate-validation ---
-    if 'candidate_argv' in cfg and cfg['profile_id'] == 'linux-node-test-v1':
+    if 'candidate_argv' in cfg and cfg['profile_id'] in {
+            'linux-node-test-v1', 'linux-node-pnpm-test-v1'}:
         argv = cfg['candidate_argv']
         if (not argv or argv != cfg['argv'] or len(argv) > 128
                 or any(len(a) > 16384 or a.startswith(('/', '~')) or '..' in a.split('/')
                        for a in argv[1:])):
             raise RuntimeRefusal('invalid_candidate_argv')
-        if argv[0] == 'npm':
-            if (argv[:2] not in (['npm', 'test'], ['npm', 'run'])
-                    or (argv[:2] == ['npm', 'run'] and argv[2:3] != ['test'])):
+        if argv[0] == 'npm' or (cfg['profile_id'] == 'linux-node-pnpm-test-v1'
+                                and argv[:2] in (['pnpm', 'test'], ['pnpm', 'run'])):
+            if argv[0] == 'npm':
+                valid = (argv[:2] in (['npm', 'test'], ['npm', 'run'])
+                         and (argv[:2] != ['npm', 'run'] or argv[2:3] == ['test']))
+            else:
+                valid = (argv[:2] in (['pnpm', 'test'], ['pnpm', 'run'])
+                         and (argv[:2] != ['pnpm', 'run'] or argv[2:3] == ['test']))
+            if not valid:
                 raise RuntimeRefusal('invalid_candidate_argv')
             # The frozen package script is expanded by structured_test_argv after projection.
         else:
@@ -1828,6 +2166,26 @@ def _validate_config(cfg):
                 structured_test_argv(cfg, None, '/tmp/ormas-node-candidate.xml')
             except RuntimeRefusal:
                 raise RuntimeRefusal('invalid_candidate_argv') from None
+    if 'candidate_argv' in cfg and cfg['profile_id'] == 'linux-go-test-v1':
+        argv = cfg['candidate_argv']
+        if (not argv or argv != cfg['argv'] or len(argv) > 128
+                or any(len(a) > 16384 or a.startswith(('/', '~')) or '..' in a.split('/')
+                       for a in argv[1:])):
+            raise RuntimeRefusal('invalid_candidate_argv')
+        try:
+            structured_test_argv(cfg, None, '/tmp/ormas-go-candidate.json')
+        except RuntimeRefusal:
+            raise RuntimeRefusal('invalid_candidate_argv') from None
+    if 'candidate_argv' in cfg and cfg['profile_id'] == 'linux-cargo-test-v1':
+        argv = cfg['candidate_argv']
+        if (not argv or argv != cfg['argv'] or len(argv) > 128
+                or any(len(a) > 16384 or a.startswith(('/', '~')) or '..' in a.split('/')
+                       for a in argv[1:])):
+            raise RuntimeRefusal('invalid_candidate_argv')
+        try:
+            structured_test_argv(cfg, None, '/tmp/ormas-cargo-candidate.json')
+        except RuntimeRefusal:
+            raise RuntimeRefusal('invalid_candidate_argv') from None
     # --- graded plain-command mode: end node-candidate-validation ---
     files = cfg['acceptance_files']
     if not isinstance(files, dict) or not files or len(files) > 1000 or any(
@@ -1982,9 +2340,10 @@ def run_verifier(cfg, *, cwd=None):
                      "--label", f"ormas.expires={int(time.time()) + cfg['limits']['timeout_s'] + 60}",
                      "--opt", "type=tmpfs", "--opt", "device=tmpfs", "--opt",
                      f"o=size={max(1, min(cfg['limits']['disk_mib'] // 4, cfg['limits']['memory_mib'] // 4))}m,uid={uid},gid={gid},mode=0700", name])
+        tmpfs_mib = 1024 if cfg['profile_id'] == 'linux-cargo-test-v1' else 256
         common = ["docker", "run", "--rm", "--pull", "never", "--platform", cfg["platform"],
                   "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
-                  "--tmpfs", "/tmp:rw,exec,size=256m", "--memory", f"{max(1, cfg['limits']['memory_mib'] // 4)}m",
+                  "--tmpfs", f"/tmp:rw,exec,size={tmpfs_mib}m", "--memory", f"{max(1, cfg['limits']['memory_mib'] // 4)}m",
                   "--cpus", str(cfg["limits"]["cpus"] / 2), "--pids-limit", "128", "--shm-size", "128m",
                   "-w", "/work", "-e", "HOME=/tmp", "-e", "CI=1", "-e", "PYTHONDONTWRITEBYTECODE=1",
                   "-e", "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1"]
@@ -1995,6 +2354,20 @@ def run_verifier(cfg, *, cwd=None):
         if cfg['profile_id'] in _PYTEST_PROFILE_IDS:
         # --- graded plain-command mode: end pytest-path ---
             common += ['-e', 'PATH=/work/.venv/bin:/usr/local/bin:/usr/bin:/bin']
+        if cfg['profile_id'] == 'linux-go-test-v1':
+            common += ['-e', 'PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin',
+                      '-e', 'GOPATH=/tmp/go', '-e', 'GOMODCACHE=/tmp/go/pkg/mod',
+                      '-e', 'GOCACHE=/tmp/go-build', '-e', 'GOSUMDB=off',
+                      '-e', 'GOTOOLCHAIN=local', '-e', 'GO111MODULE=on', '-e', 'GOWORK=off',
+                      '-e', 'GOPROXY=file:///work/.ormas-goproxy',
+                      '-e', 'GOFLAGS=-mod=readonly']
+        if cfg['profile_id'] == 'linux-cargo-test-v1':
+            common += ['-e', 'PATH=/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin',
+                      '-e', 'CARGO_HOME=/tmp/ormas-cargo-home',
+                      '-e', 'CARGO_TARGET_DIR=/tmp/ormas-cargo-target',
+                      '-e', 'CARGO_NET_OFFLINE=true', '-e', 'CARGO_BUILD_JOBS=2',
+                      '-e', 'CARGO_TERM_COLOR=never', '-e', 'CARGO_INCREMENTAL=0',
+                      '-e', 'RUST_BACKTRACE=0']
         bridge_root = scratch / 'bridge'
         bridge_root.mkdir(mode=0o700)
         helpers = scratch / 'helpers'
@@ -2020,6 +2393,17 @@ def run_verifier(cfg, *, cwd=None):
                 node_helpers.chmod(0o755)
                 (node_helpers / 'ormas_candidate.js').chmod(0o644)
                 test_argv.append('--bridge')
+        if report_kind in _GO_STRUCTURED_KINDS:
+            go_spec = json.dumps({'argv': test_argv, 'kind': report_kind})
+            test_argv = ['/work/.ormas-go-driver', go_spec,
+                         str(cfg['limits']['timeout_s']), str(cap)]
+            if 'candidate_argv' in cfg:
+                test_argv.append('--bridge')
+        if report_kind in _CARGO_STRUCTURED_KINDS:
+            test_argv = ['/work/.ormas-cargo-driver', str(cfg['limits']['timeout_s']), str(cap),
+                         *test_argv]
+            if 'candidate_argv' in cfg:
+                test_argv.append('--bridge')
         # --- graded plain-command mode: end node-driver-selection ---
         # --- graded plain-command mode: begin bridge-driver ---
         if bridge_socket_root is not None:
@@ -2031,7 +2415,8 @@ def run_verifier(cfg, *, cwd=None):
         report_container = verifier
         if 'candidate_argv' in cfg:
             report_container = candidate_container
-            if report_kind not in _NODE_STRUCTURED_KINDS:
+            if report_kind not in (_NODE_STRUCTURED_KINDS | _GO_STRUCTURED_KINDS
+                                   | _CARGO_STRUCTURED_KINDS):
                 test_argv = ['/work/.venv/bin/python', '-I', '-S', '/ormas/helpers/ormas_candidate.py',
                              json.dumps(test_argv), str(cfg['limits']['timeout_s']), str(cap)]
             # Keep pytest's own exit status from the trusted bridge; the driver
@@ -2139,6 +2524,18 @@ def run_verifier(cfg, *, cwd=None):
         sys.stdout.buffer.flush()
         report = output
         # --- graded plain-command mode: begin node-result-parsing ---
+        if report_kind in _CARGO_STRUCTURED_KINDS:
+            if bridge.error:
+                raise RuntimeRefusal(bridge.error)
+            report, cargo_payload = _cargo_result_report(
+                report_kind, report, allow_missing=True)
+            cargo_returncode = cargo_payload['returncode']
+            if cargo_returncode == 124:
+                raise RuntimeRefusal('verification_timeout')
+            if cargo_returncode == 125:
+                raise RuntimeRefusal('verification_output_limit')
+            if cargo_returncode not in {0, 1} or report is None:
+                raise RuntimeRefusal('verifier_did_not_complete_assertions')
         if report_kind in _NODE_STRUCTURED_KINDS:
             if bridge.error:
                 raise RuntimeRefusal(bridge.error)
@@ -2154,6 +2551,22 @@ def run_verifier(cfg, *, cwd=None):
             if report is None:
                 raise RuntimeRefusal('structured_test_report_missing')
             expected_code = 0 if node_returncode == 0 else 1
+            if code != expected_code:
+                raise RuntimeRefusal('verifier_did_not_complete_assertions')
+        if report_kind in _GO_STRUCTURED_KINDS:
+            if bridge.error:
+                raise RuntimeRefusal(bridge.error)
+            report, go_payload = _go_result_report(report_kind, report, allow_missing=True)
+            go_returncode = go_payload['returncode']
+            if go_returncode == 124:
+                raise RuntimeRefusal('verification_timeout')
+            if go_returncode == 125:
+                raise RuntimeRefusal('verification_output_limit')
+            if go_returncode not in {0, 1}:
+                raise RuntimeRefusal('verifier_did_not_complete_assertions')
+            if report is None:
+                raise RuntimeRefusal('structured_test_report_missing')
+            expected_code = 0 if go_returncode == 0 else 1
             if code != expected_code:
                 raise RuntimeRefusal('verifier_did_not_complete_assertions')
         # --- graded plain-command mode: end node-result-parsing ---
@@ -2228,6 +2641,2736 @@ def run_verifier(cfg, *, cwd=None):
         # served: guard.terminate()
         # served: guard.wait(timeout=5)
         # --- graded plain-command mode: end short-socket-cleanup ---
+
+
+import tarfile
+
+_PNPM_PROFILE_ID = 'linux-node-pnpm-test-v1'
+_PNPM_MANAGER_VERSION = '10.28.0'
+_PNPM_TARBALL_URL = 'https://registry.npmjs.org/pnpm/-/pnpm-10.28.0.tgz'
+_PNPM_TARBALL_SHA512 = '05df71d1421f21399e053fde567cea34d446fa02c76571441bfc1c7956e98e363088982d940465fd34480d4d90a0668bc12362f8aa88000a64e83d0b0e47be48'
+_PNPM_STORE_VERSION = 'v10'
+_PNPM_MAX_PACKAGES = 4096
+_PNPM_MAX_UNPACK_BYTES = 1024 * 1024 * 1024
+_PNPM_NAME_PATTERN = r'(?:@[A-Za-z0-9][A-Za-z0-9._-]*/)?[A-Za-z0-9][A-Za-z0-9._-]*'
+_PNPM_VERSION_PATTERN = r'[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?'
+_PNPM_PACKAGE_RE = re.compile(r'(' + _PNPM_NAME_PATTERN + r')@(' + _PNPM_VERSION_PATTERN + r')')
+_PNPM_PEER_SUFFIX_RE = re.compile(r'(?:\([A-Za-z0-9@._+/\-]*\))+')
+
+
+class _PnpmLockError(ValueError):
+    pass
+
+
+def _pnpm_lock_refusal():
+    raise RuntimeRefusal('unsupported_pnpm_lock')
+
+
+def _pnpm_yaml_single(text, pos):
+    out = []
+    index = pos + 1
+    while index < len(text):
+        char = text[index]
+        if char == "'":
+            if index + 1 < len(text) and text[index + 1] == "'":
+                out.append("'")
+                index += 2
+                continue
+            return ''.join(out), index + 1
+        if ord(char) < 32 and char != '\t':
+            raise _PnpmLockError()
+        out.append(char)
+        index += 1
+    raise _PnpmLockError()
+
+
+def _pnpm_yaml_double(text, pos):
+    index = pos + 1
+    while index < len(text):
+        char = text[index]
+        if char == '\\':
+            index += 2
+            continue
+        if char == '"':
+            token = text[pos:index + 1]
+            try:
+                value = json.loads(token)
+            except (ValueError, TypeError):
+                raise _PnpmLockError() from None
+            if not isinstance(value, str):
+                raise _PnpmLockError()
+            return value, index + 1
+        index += 1
+    raise _PnpmLockError()
+
+
+def _pnpm_yaml_flow(text):
+    def skip(pos):
+        while pos < len(text) and text[pos] == ' ':
+            pos += 1
+        return pos
+
+    def value(pos, key_context=False):
+        pos = skip(pos)
+        if pos >= len(text):
+            raise _PnpmLockError()
+        char = text[pos]
+        if char == '{':
+            result = {}
+            pos = skip(pos + 1)
+            if pos < len(text) and text[pos] == '}':
+                return result, pos + 1
+            while True:
+                key, pos = value(pos, True)
+                if not isinstance(key, str) or not key:
+                    raise _PnpmLockError()
+                pos = skip(pos)
+                if pos >= len(text) or text[pos] != ':':
+                    raise _PnpmLockError()
+                pos = skip(pos + 1)
+                item, pos = value(pos)
+                if key in result:
+                    raise _PnpmLockError()
+                result[key] = item
+                pos = skip(pos)
+                if pos < len(text) and text[pos] == ',':
+                    pos = skip(pos + 1)
+                    if pos < len(text) and text[pos] == '}':
+                        return result, pos + 1
+                    continue
+                if pos < len(text) and text[pos] == '}':
+                    return result, pos + 1
+                raise _PnpmLockError()
+        if char == '[':
+            result = []
+            pos = skip(pos + 1)
+            if pos < len(text) and text[pos] == ']':
+                return result, pos + 1
+            while True:
+                item, pos = value(pos)
+                result.append(item)
+                pos = skip(pos)
+                if pos < len(text) and text[pos] == ',':
+                    pos = skip(pos + 1)
+                    if pos < len(text) and text[pos] == ']':
+                        return result, pos + 1
+                    continue
+                if pos < len(text) and text[pos] == ']':
+                    return result, pos + 1
+                raise _PnpmLockError()
+        if char == "'":
+            return _pnpm_yaml_single(text, pos)
+        if char == '"':
+            return _pnpm_yaml_double(text, pos)
+        if char in '&*!|>%@`{}[]':
+            raise _PnpmLockError()
+        start = pos
+        while pos < len(text):
+            current = text[pos]
+            if current in ',{}[]':
+                break
+            if key_context and current == ':':
+                break
+            if current == '#' and (pos == 0 or text[pos - 1].isspace()):
+                break
+            if current == ':' and pos + 1 < len(text) and text[pos + 1] == ' ':
+                raise _PnpmLockError()
+            pos += 1
+        token = text[start:pos].strip()
+        if not token:
+            raise _PnpmLockError()
+        return token, pos
+
+    parsed, end = value(0)
+    if skip(end) != len(text):
+        raise _PnpmLockError()
+    return parsed
+
+
+def _pnpm_yaml_key(raw):
+    if not raw:
+        raise _PnpmLockError()
+    if raw[0] == "'":
+        value, end = _pnpm_yaml_single(raw, 0)
+    elif raw[0] == '"':
+        value, end = _pnpm_yaml_double(raw, 0)
+    else:
+        if raw[0] in '!&*|>%@`{},[]' or raw.startswith(('- ', '? ', ': ')):
+            raise _PnpmLockError()
+        value, end = raw, len(raw)
+    if end != len(raw) or not value or any(ord(char) < 32 for char in value):
+        raise _PnpmLockError()
+    return value
+
+
+def _pnpm_yaml_mapping(content):
+    single = double = False
+    depth = 0
+    index = 0
+    while index < len(content):
+        char = content[index]
+        if single:
+            if char == "'":
+                if index + 1 < len(content) and content[index + 1] == "'":
+                    index += 2
+                    continue
+                single = False
+        elif double:
+            if char == '\\':
+                index += 2
+                continue
+            if char == '"':
+                double = False
+        else:
+            if char == "'":
+                single = True
+            elif char == '"':
+                double = True
+            elif char in '{[':
+                depth += 1
+            elif char in '}]':
+                depth -= 1
+                if depth < 0:
+                    raise _PnpmLockError()
+            elif char == ':' and depth == 0 and (
+                    index + 1 == len(content) or content[index + 1] == ' '):
+                return _pnpm_yaml_key(content[:index].strip()), content[index + 1:].strip()
+        index += 1
+    raise _PnpmLockError()
+
+
+def _pnpm_yaml_value(text):
+    if not text:
+        raise _PnpmLockError()
+    char = text[0]
+    if char == "'":
+        value, end = _pnpm_yaml_single(text, 0)
+    elif char == '"':
+        value, end = _pnpm_yaml_double(text, 0)
+    elif char in '{[':
+        return _pnpm_yaml_flow(text)
+    else:
+        if char in '&*!|>%@`' or text.startswith(('- ', '? ', ': ')):
+            raise _PnpmLockError()
+        if any(ord(item) < 32 for item in text):
+            raise _PnpmLockError()
+        return text
+    if end != len(text):
+        raise _PnpmLockError()
+    return value
+
+
+def _pnpm_yaml_block(rows, index, indent):
+    if index >= len(rows) or rows[index][0] != indent:
+        raise _PnpmLockError()
+    list_mode = rows[index][1] == '-' or rows[index][1].startswith('- ')
+    if list_mode:
+        result = []
+        while index < len(rows) and rows[index][0] == indent:
+            content = rows[index][1]
+            if not (content == '-' or content.startswith('- ')):
+                break
+            rest = content[1:].strip()
+            index += 1
+            if rest:
+                result.append(_pnpm_yaml_value(rest))
+                if index < len(rows) and rows[index][0] > indent:
+                    raise _PnpmLockError()
+            elif index < len(rows) and rows[index][0] > indent:
+                if rows[index][0] != indent + 2:
+                    raise _PnpmLockError()
+                child, index = _pnpm_yaml_block(rows, index, indent + 2)
+                result.append(child)
+            else:
+                result.append(None)
+        return result, index
+    result = {}
+    while index < len(rows) and rows[index][0] == indent:
+        content = rows[index][1]
+        if content == '-' or content.startswith('- '):
+            break
+        key, rest = _pnpm_yaml_mapping(content)
+        if key in result:
+            raise _PnpmLockError()
+        index += 1
+        if rest:
+            result[key] = _pnpm_yaml_value(rest)
+            if index < len(rows) and rows[index][0] > indent:
+                raise _PnpmLockError()
+        elif index < len(rows) and rows[index][0] > indent:
+            if rows[index][0] != indent + 2:
+                raise _PnpmLockError()
+            child, index = _pnpm_yaml_block(rows, index, indent + 2)
+            result[key] = child
+        else:
+            result[key] = None
+    return result, index
+
+
+def _pnpm_yaml_load(raw):
+    if not isinstance(raw, bytes):
+        raise _PnpmLockError()
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        raise _PnpmLockError() from None
+    if text.startswith('\ufeff') or '\x00' in text:
+        raise _PnpmLockError()
+    rows = []
+    for line in text.splitlines():
+        if '\t' in line:
+            raise _PnpmLockError()
+        single = double = False
+        cut = len(line)
+        index = 0
+        while index < len(line):
+            char = line[index]
+            if single:
+                if char == "'":
+                    if index + 1 < len(line) and line[index + 1] == "'":
+                        index += 2
+                        continue
+                    single = False
+            elif double:
+                if char == '\\':
+                    index += 2
+                    continue
+                if char == '"':
+                    double = False
+            else:
+                if char == "'":
+                    single = True
+                elif char == '"':
+                    double = True
+                elif char == '#' and (index == 0 or line[index - 1].isspace()):
+                    cut = index
+                    break
+            index += 1
+        content = line[:cut].rstrip()
+        if not content.strip():
+            continue
+        indent = len(content) - len(content.lstrip(' '))
+        if indent % 2:
+            raise _PnpmLockError()
+        rows.append((indent, content.strip()))
+    if not rows:
+        raise _PnpmLockError()
+    document, index = _pnpm_yaml_block(rows, 0, 0)
+    if index != len(rows) or not isinstance(document, dict):
+        raise _PnpmLockError()
+    return document
+
+
+def _pnpm_package_identity(key):
+    if (not isinstance(key, str) or not key or key != key.strip()
+            or '\\' in key or '://' in key):
+        _pnpm_lock_refusal()
+    match = _PNPM_PACKAGE_RE.fullmatch(key)
+    if match is None:
+        _pnpm_lock_refusal()
+    name, version = match.groups()
+    if '..' in name or name.startswith(('.', '_')):
+        _pnpm_lock_refusal()
+    return name, version
+
+
+def _pnpm_tarball_url(name, version):
+    if name.startswith('@'):
+        scope, base = name.split('/', 1)
+        return 'https://registry.npmjs.org/' + scope + '/' + base + '/-/' + base + '-' + version + '.tgz'
+    return 'https://registry.npmjs.org/' + name + '/-/' + name + '-' + version + '.tgz'
+
+
+def _pnpm_snapshot_identity(key, packages):
+    if not isinstance(key, str) or not key or key != key.strip():
+        _pnpm_lock_refusal()
+    base = key
+    if '(' in key:
+        base, marker, _suffix = key.partition('(')
+        suffix = key[len(base):]
+        if not marker or _PNPM_PEER_SUFFIX_RE.fullmatch(suffix) is None or '..' in suffix:
+            _pnpm_lock_refusal()
+    if base not in packages:
+        _pnpm_lock_refusal()
+    return _pnpm_package_identity(base)
+
+
+def _pnpm_dependency_spec(locks):
+    if not isinstance(locks, dict) or set(locks) != {'pnpm-lock.yaml', 'package.json'}:
+        _pnpm_lock_refusal()
+    try:
+        manifest = json.loads(locks['package.json'])
+    except (ValueError, TypeError, UnicodeDecodeError):
+        _pnpm_lock_refusal()
+    if not isinstance(manifest, dict):
+        _pnpm_lock_refusal()
+    try:
+        lock = _pnpm_yaml_load(locks['pnpm-lock.yaml'])
+    except _PnpmLockError:
+        raise RuntimeRefusal('unsupported_pnpm_lock') from None
+    if lock.get('lockfileVersion') != '9.0':
+        _pnpm_lock_refusal()
+    importers = lock.get('importers')
+    if not isinstance(importers, dict) or set(importers) != {'.'}:
+        _pnpm_lock_refusal()
+    importer = importers['.']
+    if not isinstance(importer, dict):
+        _pnpm_lock_refusal()
+    clean_manifest = {key: manifest[key] for key in ('name', 'version', 'private') if key in manifest}
+    for group in ('dependencies', 'devDependencies', 'optionalDependencies'):
+        deps = manifest.get(group, {})
+        if not isinstance(deps, dict) or any(
+                not isinstance(version, str)
+                or re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version) is None
+                for version in deps.values()):
+            raise RuntimeRefusal('node_direct_dependencies_must_be_pinned')
+        locked = importer.get(group, {})
+        if not isinstance(locked, dict) or set(locked) != set(deps):
+            raise RuntimeRefusal('node_manifest_lock_mismatch')
+        for name, version in deps.items():
+            if _PNPM_NAME_PATTERN and re.fullmatch(_PNPM_NAME_PATTERN, name) is None:
+                raise RuntimeRefusal('node_manifest_lock_mismatch')
+            entry = locked[name]
+            if not isinstance(entry, dict) or entry.get('specifier') != version:
+                raise RuntimeRefusal('node_manifest_lock_mismatch')
+            locked_version = entry.get('version')
+            if not isinstance(locked_version, str):
+                raise RuntimeRefusal('node_manifest_lock_mismatch')
+            base_version = locked_version.split('(', 1)[0]
+            if base_version != version:
+                raise RuntimeRefusal('node_manifest_lock_mismatch')
+        if deps:
+            clean_manifest[group] = deps
+    packages = lock.get('packages', {})
+    if not isinstance(packages, dict) or len(packages) > _PNPM_MAX_PACKAGES:
+        _pnpm_lock_refusal()
+    artifacts = []
+    for key in sorted(packages):
+        name, version = _pnpm_package_identity(key)
+        entry = packages[key]
+        if not isinstance(entry, dict):
+            _pnpm_lock_refusal()
+        resolution = entry.get('resolution')
+        if not isinstance(resolution, dict):
+            _pnpm_lock_refusal()
+        if any(field in resolution for field in ('repo', 'commit', 'type', 'directory')):
+            _pnpm_lock_refusal()
+        integrity = resolution.get('integrity')
+        if (not isinstance(integrity, str)
+                or re.fullmatch(r'sha(?:256|512)-[A-Za-z0-9+/]+={0,2}', integrity) is None):
+            raise RuntimeRefusal('unsupported_node_registry_or_integrity')
+        algorithm, encoded = integrity.split('-', 1)
+        try:
+            expected = base64.b64decode(encoded, validate=True)
+        except (ValueError, TypeError):
+            raise RuntimeRefusal('invalid_dependency_integrity') from None
+        if len(expected) != hashlib.new(algorithm).digest_size:
+            raise RuntimeRefusal('invalid_dependency_integrity')
+        url = _pnpm_tarball_url(name, version)
+        if 'tarball' in resolution and resolution['tarball'] != url:
+            raise RuntimeRefusal('unsupported_node_registry_or_integrity')
+        artifacts.append({
+            'url': url, 'algorithm': algorithm, 'digest': expected.hex(),
+            'name': name, 'version': version,
+        })
+    snapshots = lock.get('snapshots', {})
+    if not isinstance(snapshots, dict) or len(snapshots) > _PNPM_MAX_PACKAGES * 2:
+        _pnpm_lock_refusal()
+    for key, entry in snapshots.items():
+        _pnpm_snapshot_identity(key, packages)
+        if not isinstance(entry, dict):
+            _pnpm_lock_refusal()
+        for group in ('dependencies', 'optionalDependencies'):
+            deps = entry.get(group, {})
+            if not isinstance(deps, dict):
+                _pnpm_lock_refusal()
+            for name, version in deps.items():
+                if re.fullmatch(_PNPM_NAME_PATTERN, name) is None or not isinstance(version, str):
+                    _pnpm_lock_refusal()
+                base_version = version.split('(', 1)[0]
+                if re.fullmatch(_PNPM_VERSION_PATTERN, base_version) is None:
+                    _pnpm_lock_refusal()
+                if name + '@' + base_version not in packages:
+                    _pnpm_lock_refusal()
+    return artifacts, clean_manifest
+
+
+_TAR_MAX_EXTENDED_HEADER_BYTES = 65536
+
+
+def _make_bounded_tarinfo(budget):
+    """Return a TarInfo subclass that bounds PAX/GNU metadata before reading it."""
+    meta_headers = [0]
+
+    class _BoundedTarInfo(tarfile.TarInfo):
+        def _reserve_extended(self):
+            if (type(self.size) is not int or self.size < 0
+                    or self.size > _TAR_MAX_EXTENDED_HEADER_BYTES):
+                raise RuntimeRefusal('extraction_budget_exceeded')
+            meta_headers[0] += 1
+            if meta_headers[0] > budget.member_cap:
+                raise RuntimeRefusal('extraction_budget_exceeded')
+            block_bytes = max(512, ((self.size + 511) // 512) * 512)
+            budget.reserve(block_bytes, 0)
+
+        def _proc_gnulong(self, tarfile_obj):
+            self._reserve_extended()
+            return super()._proc_gnulong(tarfile_obj)
+
+        def _proc_pax(self, tarfile_obj):
+            self._reserve_extended()
+            return super()._proc_pax(tarfile_obj)
+
+        def _proc_sparse(self, tarfile_obj):
+            raise RuntimeRefusal('extraction_budget_exceeded')
+
+        def _proc_gnusparse_00(self, next_member, raw_headers):
+            raise RuntimeRefusal('extraction_budget_exceeded')
+
+        def _proc_gnusparse_01(self, next_member, pax_headers):
+            raise RuntimeRefusal('extraction_budget_exceeded')
+
+        def _proc_gnusparse_10(self, next_member, pax_headers, tarfile_obj):
+            raise RuntimeRefusal('extraction_budget_exceeded')
+
+    return _BoundedTarInfo
+
+
+def _iter_tar_stream(archive, refusal):
+    """Yield tar members sequentially without materializing getmembers()."""
+    while True:
+        try:
+            member = archive.next()
+        except (tarfile.TarError, EOFError, OSError):
+            raise RuntimeRefusal(refusal) from None
+        if member is None:
+            return
+        if member.issparse():
+            raise RuntimeRefusal('extraction_budget_exceeded')
+        yield member
+
+
+def _pnpm_store_add(store, tarball, name, version, integrity_hex, algorithm='sha512', budget=None):
+    budget = budget if budget is not None else _ExtractionBudget()
+    if hashlib.new(algorithm, tarball).hexdigest() != integrity_hex:
+        raise RuntimeRefusal('dependency_integrity_failed')
+    files = {}
+    total = 0
+    try:
+        archive = tarfile.open(
+            fileobj=io.BytesIO(tarball), mode='r|gz',
+            tarinfo=_make_bounded_tarinfo(budget))
+    except (tarfile.TarError, OSError):
+        raise RuntimeRefusal('dependency_integrity_failed') from None
+    with archive:
+        for member in _iter_tar_stream(archive, 'dependency_integrity_failed'):
+            if member.isdir():
+                budget.reserve(0, 1)
+                continue
+            if not member.isfile():
+                raise RuntimeRefusal('dependency_integrity_failed')
+            parts = member.name.split('/')
+            if (len(parts) < 2 or parts[0] != 'package'
+                    or any(part in ('', '.', '..') for part in parts)
+                    or '\\' in member.name):
+                raise RuntimeRefusal('dependency_integrity_failed')
+            relative = '/'.join(parts[1:])
+            if member.size < 0:
+                raise RuntimeRefusal('dependency_integrity_failed')
+            total += member.size
+            if total > _PNPM_MAX_UNPACK_BYTES:
+                raise RuntimeRefusal('dependency_integrity_failed')
+            try:
+                source = archive.extractfile(member)
+            except (OSError, tarfile.TarError):
+                raise RuntimeRefusal('dependency_integrity_failed') from None
+            fd, temporary = _temporary_member(store / _PNPM_STORE_VERSION)
+            try:
+                with os.fdopen(fd, 'wb') as output:
+                    digest = _stream_member(
+                        source, output, size=member.size, budget=budget,
+                        refusal='dependency_integrity_failed', algorithm='sha512')
+                mode = member.mode & 0o777
+                suffix = '-exec' if mode & 0o111 else ''
+                target = store / _PNPM_STORE_VERSION / 'files' / digest[:2] / (digest[2:] + suffix)
+                if target.exists():
+                    temporary.unlink()
+                else:
+                    _commit_member(temporary, target, mode)
+            except Exception:
+                try:
+                    temporary.unlink()
+                except OSError:
+                    pass
+                raise
+            files[relative] = {
+                'checkedAt': 1,
+                'integrity': 'sha512-' + base64.b64encode(bytes.fromhex(digest)).decode(),
+                'mode': mode,
+                'size': member.size,
+            }
+    index_hex = integrity_hex[:64]
+    index_name = (index_hex[2:] + '-' + name.replace('/', '+') + '@' + version + '.json')
+    index_path = store / _PNPM_STORE_VERSION / 'index' / index_hex[:2] / index_name
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    index_path.write_text(json.dumps({
+        'name': name, 'version': version, 'requiresBuild': False, 'files': files,
+    }, separators=(',', ':')))
+
+
+def _pnpm_fetch_dependencies(cfg, spec, clean_manifest, raw_locks, artifacts, deadline, budget, session, extraction=None):
+    extraction = extraction if extraction is not None else _ExtractionBudget(cfg)
+    used = 0
+    for index, artifact in enumerate(spec):
+        target = artifacts / (str(index) + '.tgz')
+        used += _download(artifact['url'], target, hosts={'registry.npmjs.org'},
+                          deadline=deadline, budget=budget - used, session=session)
+        if hashlib.new(artifact['algorithm'], target.read_bytes()).hexdigest() != artifact['digest']:
+            raise RuntimeRefusal('dependency_integrity_failed')
+    pnpm_target = artifacts / 'pnpm.tgz'
+    used += _download(_PNPM_TARBALL_URL, pnpm_target, hosts={'registry.npmjs.org'},
+                      deadline=deadline, budget=budget - used, session=session)
+    if hashlib.sha512(pnpm_target.read_bytes()).hexdigest() != _PNPM_TARBALL_SHA512:
+        raise RuntimeRefusal('dependency_integrity_failed')
+    (artifacts / 'npmrc-user').write_text('')
+    (artifacts / 'npmrc-global').write_text('')
+    (artifacts / 'package.json').write_text(json.dumps(clean_manifest))
+    (artifacts / 'pnpm-lock.yaml').write_bytes(raw_locks['pnpm-lock.yaml'])
+    store = artifacts / 'pnpm-store'
+    for index, artifact in enumerate(spec):
+        _pnpm_store_add(store, (artifacts / (str(index) + '.tgz')).read_bytes(),
+                        artifact['name'], artifact['version'], artifact['digest'],
+                        artifact['algorithm'], budget=extraction)
+    return used
+
+
+def _pnpm_safe_extra(extra):
+    if extra[:1] == ['--']:
+        extra = extra[1:]
+
+    def safe_path(value):
+        return (bool(value) and not value.startswith(('-', '/', '~'))
+                and '..' not in value and '\\' not in value
+                and re.search(r'&&|\|\||[;|&<>`\r\n]|\$\(|\$\{', value) is None)
+
+    index = 0
+    while index < len(extra):
+        argument = extra[index]
+        if argument in {'-p', '--project'}:
+            if index + 1 >= len(extra) or not safe_path(extra[index + 1]):
+                raise RuntimeRefusal('unsupported_profile_command')
+            index += 2
+            continue
+        if argument not in {'--silent', '--bail', '--run'} and not safe_path(argument):
+            raise RuntimeRefusal('unsupported_profile_command')
+        index += 1
+    return extra
+
+
+def _pnpm_structured_test_argv(cfg, candidate, report_path, _depth=0):
+    if _depth > 2:
+        raise RuntimeRefusal('unsupported_profile_command')
+    argv = list(cfg['argv'])
+    if argv[:2] in (['pnpm', 'test'], ['pnpm', 'run']):
+        if argv[:2] == ['pnpm', 'run'] and argv[2:3] != ['test']:
+            raise RuntimeRefusal('unsupported_profile_command')
+        extra = _pnpm_safe_extra(argv[2:] if argv[:2] == ['pnpm', 'test'] else argv[3:])
+        if candidate is None:
+            raise RuntimeRefusal('unsupported_profile_command')
+        try:
+            manifest = json.loads((candidate / 'package.json').read_bytes())
+            script = manifest.get('scripts', {}).get('test')
+        except (OSError, ValueError, TypeError, AttributeError):
+            raise RuntimeRefusal('test_script_required') from None
+        if not isinstance(script, str):
+            raise RuntimeRefusal('test_script_required')
+        if re.search(r'&&|\|\||[;|&<>`\r\n]|\$\(|\$\{', script):
+            raise RuntimeRefusal('unsupported_profile_command')
+        try:
+            script_argv = shlex.split(script)
+        except ValueError:
+            raise RuntimeRefusal('unsupported_profile_command') from None
+        script_argv += extra
+        if script_argv[:1] == ['pnpm']:
+            return _pnpm_structured_test_argv(
+                {'profile_id': _PNPM_PROFILE_ID, 'argv': script_argv},
+                candidate, report_path, _depth + 1)
+        return structured_test_argv(
+            {'profile_id': _PNPM_PROFILE_ID, 'argv': script_argv}, candidate, report_path,
+            _pnpm=False)
+    if argv[:2] == ['pnpm', 'exec']:
+        if len(argv) < 3:
+            raise RuntimeRefusal('unsupported_profile_command')
+        return _pnpm_structured_test_argv(
+            {'profile_id': _PNPM_PROFILE_ID, 'argv': argv[2:]}, candidate, report_path, _depth + 1)
+    if argv[:1] == ['pnpm']:
+        raise RuntimeRefusal('unsupported_profile_command')
+    return structured_test_argv(
+        {'profile_id': _PNPM_PROFILE_ID, 'argv': argv}, candidate, report_path,
+        _pnpm=False)
+
+
+# --- linux-go-test-v1: closed go.mod/go.sum parsing, verified module prefetch ---
+_GO_PROFILE_ID = 'linux-go-test-v1'
+_GO_LOCAL_VERSION = (1, 26, 12)
+_GO_VERSION_RE = re.compile(r'v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?')
+_GO_MODULE_PATH_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._~-]*(?:/[A-Za-z0-9._~-]+)*')
+_GO_TOOLCHAIN_RE = re.compile(r'go([0-9]+\.[0-9]+(?:\.[0-9]+)?)')
+_GO_MAX_ZIP_BYTES = 1024 * 1024 * 1024
+
+
+def _go_escape(value):
+    """Go module.EscapePath/EscapeVersion: uppercase is !lower, bang is !!."""
+    escaped = []
+    for char in value:
+        if 'A' <= char <= 'Z':
+            escaped.append('!' + char.lower())
+        elif char == '!':
+            escaped.append('!!')
+        else:
+            escaped.append(char)
+    return ''.join(escaped)
+
+
+def _go_valid_module_path(value):
+    if not isinstance(value, str) or not value or len(value) > 512:
+        return False
+    if value.startswith('/') or value.endswith('/') or '\\' in value or '..' in value:
+        return False
+    if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in value):
+        return False
+    if _GO_MODULE_PATH_RE.fullmatch(value) is None:
+        return False
+    return all(part not in ('', '.', '..') for part in value.split('/'))
+
+
+def _go_valid_version(value):
+    return (isinstance(value, str) and len(value) <= 256
+            and _GO_VERSION_RE.fullmatch(value) is not None)
+
+
+def _go_version_tuple(value):
+    try:
+        return tuple(int(part) for part in value.split('.'))
+    except (ValueError, AttributeError):
+        return None
+
+
+def _go_version_at_most_local(value):
+    parsed = _go_version_tuple(value)
+    if parsed is None or len(parsed) > 3:
+        return False
+    padded = parsed + (0,) * (3 - len(parsed))
+    return padded <= _GO_LOCAL_VERSION
+
+
+def _go_parse_mod(raw):
+    """Closed go.mod subset: module, go, toolchain, require; no replace/exclude."""
+    if not isinstance(raw, bytes):
+        raise RuntimeRefusal('unsupported_go_mod')
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        raise RuntimeRefusal('unsupported_go_mod') from None
+    if text.startswith('\ufeff') or '\x00' in text:
+        raise RuntimeRefusal('unsupported_go_mod')
+    module = None
+    go_version = None
+    toolchain = None
+    requires = []
+    in_require = False
+    for line in text.splitlines():
+        if any(ord(char) < 32 and char != '\t' for char in line):
+            raise RuntimeRefusal('unsupported_go_mod')
+        stripped = line.strip()
+        if not stripped or stripped.startswith('//'):
+            continue
+        if '//' in stripped:
+            stripped = stripped.split('//', 1)[0].rstrip()
+            if not stripped:
+                continue
+        if in_require:
+            if stripped == ')':
+                in_require = False
+                continue
+            parts = stripped.split()
+            if len(parts) != 2:
+                raise RuntimeRefusal('unsupported_go_mod')
+            path, version = parts
+            if not _go_valid_module_path(path):
+                raise RuntimeRefusal('invalid_go_module_path')
+            if not _go_valid_version(version):
+                raise RuntimeRefusal('unsupported_go_mod')
+            requires.append((path, version))
+            continue
+        if stripped == 'require (':
+            in_require = True
+            continue
+        if stripped == ')':
+            raise RuntimeRefusal('unsupported_go_mod')
+        parts = stripped.split()
+        directive = parts[0]
+        if directive == 'module':
+            if len(parts) != 2 or module is not None:
+                raise RuntimeRefusal('unsupported_go_mod')
+            module = parts[1]
+            if not _go_valid_module_path(module):
+                raise RuntimeRefusal('invalid_go_module_path')
+        elif directive == 'go':
+            if len(parts) != 2 or go_version is not None:
+                raise RuntimeRefusal('unsupported_go_mod')
+            go_version = parts[1]
+            if (re.fullmatch(r'[0-9]+\.[0-9]+(?:\.[0-9]+)?', go_version) is None
+                    or not _go_version_at_most_local(go_version)):
+                raise RuntimeRefusal('unsupported_go_mod')
+        elif directive == 'toolchain':
+            if len(parts) != 2 or toolchain is not None:
+                raise RuntimeRefusal('unsupported_go_mod')
+            toolchain = parts[1]
+            match = _GO_TOOLCHAIN_RE.fullmatch(toolchain)
+            if match is None or not _go_version_at_most_local(match.group(1)):
+                raise RuntimeRefusal('unsupported_go_mod')
+        elif directive == 'require':
+            if len(parts) != 3:
+                raise RuntimeRefusal('unsupported_go_mod')
+            path, version = parts[1], parts[2]
+            if not _go_valid_module_path(path):
+                raise RuntimeRefusal('invalid_go_module_path')
+            if not _go_valid_version(version):
+                raise RuntimeRefusal('unsupported_go_mod')
+            requires.append((path, version))
+        elif directive == 'replace':
+            raise RuntimeRefusal('unsupported_go_mod')
+        else:
+            raise RuntimeRefusal('unsupported_go_mod')
+    if in_require or module is None:
+        raise RuntimeRefusal('unsupported_go_mod')
+    seen = set()
+    for path, _version in requires:
+        if path in seen:
+            raise RuntimeRefusal('unsupported_go_mod')
+        seen.add(path)
+    return {'module': module, 'go': go_version, 'toolchain': toolchain, 'requires': requires}
+
+
+def _go_parse_sum(raw):
+    """Parse `<module> <version>[/go.mod] h1:<base64-sha256>` checksum rows."""
+    entries = {}
+    if raw is None:
+        return entries
+    if not isinstance(raw, bytes):
+        raise RuntimeRefusal('unsupported_go_sum')
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        raise RuntimeRefusal('unsupported_go_sum') from None
+    if '\x00' in text:
+        raise RuntimeRefusal('unsupported_go_sum')
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        if any(ord(char) < 32 or ord(char) == 127 for char in line):
+            raise RuntimeRefusal('unsupported_go_sum')
+        parts = line.split()
+        if len(parts) != 3:
+            raise RuntimeRefusal('unsupported_go_sum')
+        module, version, checksum = parts
+        if not _go_valid_module_path(module):
+            raise RuntimeRefusal('invalid_go_module_path')
+        kind = 'zip'
+        if version.endswith('/go.mod'):
+            version = version[:-len('/go.mod')]
+            kind = 'mod'
+        if not _go_valid_version(version):
+            raise RuntimeRefusal('unsupported_go_sum')
+        if not checksum.startswith('h1:'):
+            raise RuntimeRefusal('missing_go_checksum')
+        encoded = checksum[3:]
+        try:
+            decoded = base64.b64decode(encoded, validate=True)
+        except (ValueError, TypeError):
+            raise RuntimeRefusal('invalid_go_checksum') from None
+        if len(decoded) != 32 or base64.b64encode(decoded).decode() != encoded:
+            raise RuntimeRefusal('invalid_go_checksum')
+        entry = entries.setdefault((module, version), {})
+        if kind in entry:
+            raise RuntimeRefusal('unsupported_go_sum')
+        entry[kind] = checksum
+    return entries
+
+
+def _go_proxy_url(module, version, suffix):
+    return ('https://proxy.golang.org/' + _go_escape(module) + '/@v/'
+            + _go_escape(version) + suffix)
+
+
+def _go_dependency_spec(locks):
+    """Closed Go dependency declaration: go.mod requires and go.sum h1 pins."""
+    if not isinstance(locks, dict) or 'go.mod' not in locks or set(locks) - {'go.mod', 'go.sum'}:
+        raise RuntimeRefusal('unsupported_go_mod')
+    module = _go_parse_mod(locks['go.mod'])
+    checksums = _go_parse_sum(locks.get('go.sum'))
+    if not module['requires']:
+        # Pure-stdlib module: an absent or empty go.sum is valid and downloads nothing.
+        return [], None
+    if 'go.sum' not in locks or not locks['go.sum'].strip():
+        raise RuntimeRefusal('missing_go_checksum')
+    artifacts = []
+    for path, version in module['requires']:
+        entry = checksums.get((path, version), {})
+        if 'zip' not in entry or 'mod' not in entry:
+            raise RuntimeRefusal('missing_go_checksum')
+        artifacts.append({
+            'module': path,
+            'version': version,
+            'mod_h1': entry['mod'],
+            'zip_h1': entry['zip'],
+        })
+    return artifacts, None
+
+
+def _go_hash1(files):
+    """Go dirhash.Hash1 over (filename, bytes) pairs or streamed digests."""
+    rows = []
+    for item in files:
+        if len(item) == 2:
+            name, data = item
+            if not isinstance(data, bytes):
+                raise RuntimeRefusal('invalid_go_zip_entry')
+            digest = hashlib.sha256(data).hexdigest()
+        else:
+            name, digest, _size = item
+            if not isinstance(digest, str) or re.fullmatch(r'[0-9a-f]{64}', digest) is None:
+                raise RuntimeRefusal('invalid_go_zip_entry')
+        if not isinstance(name, str) or '\n' in name or '\r' in name:
+            raise RuntimeRefusal('invalid_go_zip_entry')
+        rows.append((name, digest))
+    rows.sort(key=lambda row: row[0])
+    digest = hashlib.sha256(
+        ''.join(digest + '  ' + name + '\n' for name, digest in rows).encode()
+    ).digest()
+    return 'h1:' + base64.b64encode(digest).decode()
+
+
+def _go_zip_member_name(name):
+    if not isinstance(name, str) or not name or len(name) > 4096:
+        raise RuntimeRefusal('invalid_go_zip_entry')
+    if name.startswith(('/', '\\')) or '\\' in name:
+        raise RuntimeRefusal('invalid_go_zip_entry')
+    if any(ord(char) < 32 or ord(char) == 127 for char in name):
+        raise RuntimeRefusal('invalid_go_zip_entry')
+    if any(part in ('', '.', '..') for part in name.split('/')):
+        raise RuntimeRefusal('invalid_go_zip_entry')
+
+
+def _check_zip_entry_budget(data, budget):
+    """Bound ZIP central-directory entry count and size before ZipFile allocates."""
+    import struct
+    if len(data) < 22:
+        raise RuntimeRefusal('invalid_go_zip_entry')
+    tail_start = max(0, len(data) - 65557)
+    pos = data.rfind(b'PK\x05\x06', tail_start)
+    if pos < 0 or len(data) - pos < 22:
+        raise RuntimeRefusal('invalid_go_zip_entry')
+    entries_disk, entries_total, cd_size, cd_offset = struct.unpack_from('<HHII', data, pos + 8)
+    has_zip64 = pos >= 20 and data[pos - 20:pos - 16] == b'PK\x06\x07'
+    if (has_zip64 or entries_disk == 0xFFFF or entries_total == 0xFFFF
+            or cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF):
+        if not has_zip64 or pos < 76:
+            raise RuntimeRefusal('invalid_go_zip_entry')
+        _, eocd64_offset, _ = struct.unpack_from('<IQI', data, pos - 16)
+        if (eocd64_offset != pos - 76
+                or data[eocd64_offset:eocd64_offset + 4] != b'PK\x06\x06'):
+            raise RuntimeRefusal('invalid_go_zip_entry')
+        entries_disk, entries_total, cd_size = struct.unpack_from('<QQQ', data, eocd64_offset + 24)
+    remaining_members = budget.member_cap - budget.members_used
+    if entries_total > remaining_members or entries_disk > remaining_members:
+        raise RuntimeRefusal('extraction_budget_exceeded')
+    if cd_size > len(data) or cd_size > max(budget.member_cap * 1024, 16 * 1024 * 1024):
+        raise RuntimeRefusal('extraction_budget_exceeded')
+
+
+def _go_zip_members(data, budget=None):
+    """Validated regular zip members as (name, sha256, size), streamed."""
+    budget = budget if budget is not None else _ExtractionBudget()
+    _check_zip_entry_budget(data, budget)
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            members = []
+            seen = set()
+            total = 0
+            for info in archive.infolist():
+                name = info.filename
+                directory = info.is_dir() or name.endswith('/')
+                if directory:
+                    _go_zip_member_name(name.rstrip('/'))
+                    budget.reserve(0, 1)
+                    continue
+                _go_zip_member_name(name)
+                if name in seen:
+                    raise RuntimeRefusal('invalid_go_zip_entry')
+                seen.add(name)
+                mode = info.external_attr >> 16
+                if stat.S_ISLNK(mode):
+                    raise RuntimeRefusal('invalid_go_zip_entry')
+                if mode and stat.S_IFMT(mode) not in (0, stat.S_IFREG):
+                    raise RuntimeRefusal('invalid_go_zip_entry')
+                if info.file_size < 0:
+                    raise RuntimeRefusal('invalid_go_zip_entry')
+                total += info.file_size
+                if total > _GO_MAX_ZIP_BYTES:
+                    raise RuntimeRefusal('invalid_go_zip_entry')
+                with archive.open(info) as source:
+                    digest = _stream_member(
+                        source, None, size=info.file_size, budget=budget,
+                        refusal='invalid_go_zip_entry')
+                members.append((name, digest, info.file_size))
+            return members
+    except RuntimeRefusal:
+        raise
+    except (OSError, ValueError, zipfile.BadZipFile, NotImplementedError):
+        raise RuntimeRefusal('invalid_go_zip') from None
+
+
+def _go_zip_hashes(data, module, version, budget=None):
+    """Accept Go's prefix-stripped HashZip and the equivalent raw-member form."""
+    members = _go_zip_members(data, budget=budget)
+    hashes = {_go_hash1(members)}
+    prefixes = {
+        _go_escape(module) + '@' + _go_escape(version) + '/',
+        module + '@' + version + '/',
+    }
+    for prefix in prefixes:
+        if members and all(name.startswith(prefix) for name, _digest, _size in members):
+            stripped = [(name[len(prefix):], digest, size)
+                        for name, digest, size in members]
+            if all(name for name, _digest, _size in stripped):
+                hashes.add(_go_hash1(stripped))
+    return hashes
+
+
+def _go_test_selector(value):
+    if not isinstance(value, str) or not value or len(value) > 512:
+        raise RuntimeRefusal('invalid_go_test_selector')
+    if value.startswith(('/', '~', '-')) or '\\' in value:
+        raise RuntimeRefusal('invalid_go_test_selector')
+    if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in value):
+        raise RuntimeRefusal('invalid_go_test_selector')
+    if any(meta in value for meta in ('&&', '||', ';', '|', '&', '<', '>', '`', '$(', '${')):
+        raise RuntimeRefusal('invalid_go_test_selector')
+    if value.endswith('.go'):
+        if not value.endswith('_test.go') or '..' in value:
+            raise RuntimeRefusal('invalid_go_test_selector')
+        if any(part in ('', '..', '.git') for part in value.split('/')):
+            raise RuntimeRefusal('invalid_go_test_selector')
+        return value
+    if value in {'.', './...', '...'}:
+        return value
+    relative = value[2:] if value.startswith('./') else value
+    if not relative or relative.endswith('/'):
+        raise RuntimeRefusal('invalid_go_test_selector')
+    if any(part == '..' for part in relative.split('/')):
+        raise RuntimeRefusal('invalid_go_test_selector')
+    if '..' in relative and re.fullmatch(
+            r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*/\.\.\.', relative) is None:
+        raise RuntimeRefusal('invalid_go_test_selector')
+    if re.fullmatch(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*(?:/\.\.\.)?', relative) is None:
+        raise RuntimeRefusal('invalid_go_test_selector')
+    return value
+
+
+def _go_safe_run_pattern(value):
+    if not isinstance(value, str) or not value or len(value) > 256:
+        return False
+    if value.startswith('-') or '/' in value or '~' in value or '..' in value:
+        return False
+    if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in value):
+        return False
+    if any(char in value for char in ('`', ';', '&', '<', '>')):
+        return False
+    if '$(' in value or '${' in value:
+        return False
+    return True
+
+
+def _go_test_arguments(args):
+    """Parse closed `go test` flags/selectors; return (flags, selectors)."""
+    flags = []
+    selectors = []
+    index = 0
+    while index < len(args):
+        argument = args[index]
+        if argument in {'-json', '-v', '-count=1'}:
+            if argument not in flags:
+                flags.append(argument)
+            index += 1
+            continue
+        if argument == '-run' or argument.startswith('-run='):
+            if argument == '-run':
+                index += 1
+                if index >= len(args):
+                    raise RuntimeRefusal('unsupported_go_test_option')
+                pattern = args[index]
+            else:
+                pattern = argument.split('=', 1)[1]
+            if not _go_safe_run_pattern(pattern):
+                raise RuntimeRefusal('unsupported_go_test_option')
+            flags.extend(['-run', pattern])
+            index += 1
+            continue
+        if argument.startswith('-'):
+            raise RuntimeRefusal('unsupported_go_test_option')
+        selectors.append(_go_test_selector(argument))
+        index += 1
+    if not selectors:
+        raise RuntimeRefusal('explicit_test_paths_required')
+    return flags, selectors
+
+
+def go_test_selectors(argv):
+    """Selectors from a `go test` argv (canonical -json form included)."""
+    if not isinstance(argv, list) or len(argv) < 2 or argv[:2] != ['go', 'test']:
+        raise RuntimeRefusal('unsupported_profile_command')
+    return list(_go_test_arguments(list(argv[2:]))[1])
+
+
+def go_test_files(root, selectors):
+    """Expand validated Go selectors to the repository's *_test.go files."""
+    root = Path(root)
+    names = set()
+    for selector in selectors:
+        _go_test_selector(selector)
+        if selector.endswith('_test.go'):
+            target = root / selector
+            if target.is_file() and not target.is_symlink():
+                names.add(selector)
+            continue
+        if selector in {'.', './...', '...'}:
+            prefix, recursive = '', True
+        elif selector.endswith('/...'):
+            prefix, recursive = selector[:-4], True
+        else:
+            prefix, recursive = selector, False
+        if prefix.startswith('./'):
+            prefix = prefix[2:]
+        prefix = prefix.strip('/')
+        base = root / prefix if prefix else root
+        if not base.is_dir():
+            continue
+        candidates = base.rglob('*_test.go') if recursive else base.glob('*_test.go')
+        for path in candidates:
+            if path.is_file() and not path.is_symlink():
+                names.add(path.relative_to(root).as_posix())
+    return sorted(names)
+
+
+def _go_structured_test_argv(cfg, candidate, report_path):
+    if not isinstance(cfg, dict) or cfg.get('profile_id') != _GO_PROFILE_ID:
+        raise RuntimeRefusal('unsupported_profile_command')
+    argv = cfg.get('argv')
+    if not isinstance(argv, list) or len(argv) < 2 or argv[:2] != ['go', 'test']:
+        raise RuntimeRefusal('unsupported_profile_command')
+    flags, selectors = _go_test_arguments(argv[2:])
+    return ['go', 'test', '-json'] + [flag for flag in flags if flag != '-json'] + selectors, 'go-json'
+
+
+def _go_json_outcomes(raw):
+    if isinstance(raw, bytes):
+        try:
+            text = raw.decode('utf-8')
+        except UnicodeDecodeError:
+            return None
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        return None
+    packages = {}
+    tests = {}
+    final = False
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return None
+        if not isinstance(event, dict):
+            return None
+        action = event.get('Action')
+        if action not in {'start', 'run', 'pause', 'cont', 'pass', 'bench', 'fail', 'output', 'skip'}:
+            return None
+        package = event.get('Package')
+        test = event.get('Test')
+        if action in {'pass', 'fail', 'skip'}:
+            if not isinstance(package, str) or not package:
+                return None
+            if test is None:
+                packages[package] = action
+            else:
+                if not isinstance(test, str) or not test:
+                    return None
+                tests[(package, test)] = action
+            final = True
+        elif action in {'start', 'run', 'pause', 'cont'}:
+            if not isinstance(package, str) or not package:
+                return None
+            if test is not None and (not isinstance(test, str) or not test):
+                return None
+        elif action == 'output':
+            if not isinstance(event.get('Output', ''), str):
+                return None
+        elif action == 'bench':
+            if not isinstance(package, str) or not package:
+                return None
+    if not final:
+        return None
+    return {'packages': packages, 'tests': tests}
+
+
+def go_test_counts(raw):
+    """Final package/test action counts from `go test -json` NDJSON."""
+    outcomes = _go_json_outcomes(raw)
+    if outcomes is None:
+        return None
+    packages = outcomes['packages']
+    tests = outcomes['tests']
+    return {
+        'packages': len(packages),
+        'package_pass': sum(action == 'pass' for action in packages.values()),
+        'package_fail': sum(action == 'fail' for action in packages.values()),
+        'package_skip': sum(action == 'skip' for action in packages.values()),
+        'tests': len(tests),
+        'test_pass': sum(action == 'pass' for action in tests.values()),
+        'test_fail': sum(action == 'fail' for action in tests.values()),
+        'test_skip': sum(action == 'skip' for action in tests.values()),
+    }
+
+
+def _go_structured_result(raw):
+    outcomes = _go_json_outcomes(raw)
+    if outcomes is None:
+        return 'setup'
+    test_actions = set(outcomes['tests'].values())
+    package_actions = set(outcomes['packages'].values())
+    if 'fail' in test_actions:
+        return 'assertion'
+    if 'fail' in package_actions:
+        # Build/TestMain/package failure has no Test key; it is not a red assertion.
+        return 'setup'
+    if 'pass' in test_actions:
+        return 'pass'
+    return 'setup'
+
+
+# Candidate-side driver for Graded plain `go test -json` commands. The verifier
+# executes the same static binary with --bridge; the candidate runs the actual
+# test. It is built offline during the install phase from stdlib-only source.
+CANDIDATE_GO_DRIVER_SOURCE = r'''package main
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"strconv"
+	"sync"
+	"syscall"
+	"time"
+)
+
+type driverSpec struct {
+	Argv []string `json:"argv"`
+	Kind string   `json:"kind"`
+}
+
+type driverPayload struct {
+	Returncode int     `json:"returncode"`
+	Stdout     string  `json:"stdout"`
+	Stderr     string  `json:"stderr"`
+	Report     *string `json:"report"`
+}
+
+type capState struct {
+	sync.Mutex
+	total    int
+	cap      int
+	exceeded bool
+	cmd      *exec.Cmd
+}
+
+type capWriter struct {
+	state *capState
+	buf   bytes.Buffer
+}
+
+func (writer *capWriter) Write(block []byte) (int, error) {
+	state := writer.state
+	state.Lock()
+	defer state.Unlock()
+	if state.exceeded {
+		return len(block), nil
+	}
+	state.total += len(block)
+	if state.total > state.cap {
+		state.exceeded = true
+		if state.cmd.Process != nil {
+			_ = syscall.Kill(-state.cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return len(block), nil
+	}
+	return writer.buf.Write(block)
+}
+
+func emit(payload driverPayload) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		os.Exit(2)
+	}
+	_, _ = os.Stdout.Write(append(data, '\n'))
+}
+
+func runDirect(spec driverSpec, timeoutS int, capBytes int) driverPayload {
+	if len(spec.Argv) == 0 || spec.Kind != "go-json" {
+		return driverPayload{Returncode: 128, Stderr: "invalid_candidate_driver_request"}
+	}
+	for _, value := range spec.Argv {
+		if value == "" {
+			return driverPayload{Returncode: 128, Stderr: "invalid_candidate_driver_request"}
+		}
+	}
+	cmd := exec.Command(spec.Argv[0], spec.Argv[1:]...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	state := &capState{cap: capBytes, cmd: cmd}
+	stdout := &capWriter{state: state}
+	stderr := &capWriter{state: state}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		return driverPayload{Returncode: 127, Stderr: err.Error()}
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	timer := time.NewTimer(time.Duration(timeoutS) * time.Second)
+	defer timer.Stop()
+	timedOut := false
+	var waitErr error
+	select {
+	case waitErr = <-done:
+	case <-timer.C:
+		timedOut = true
+		if cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		waitErr = <-done
+	}
+	code := 0
+	if timedOut {
+		code = 124
+	} else if state.exceeded {
+		code = 125
+	} else if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			code = exitErr.ExitCode()
+			if code < 0 {
+				code = 128
+			}
+		} else {
+			code = 127
+		}
+	}
+	payload := driverPayload{Returncode: code, Stdout: "", Stderr: stderr.buf.String()}
+	if !timedOut && !state.exceeded {
+		report := stdout.buf.String()
+		payload.Report = &report
+	}
+	return payload
+}
+
+func bridgeLine(conn net.Conn, limit int) ([]byte, error) {
+	var data bytes.Buffer
+	block := make([]byte, 4096)
+	for {
+		count, err := conn.Read(block)
+		if count > 0 {
+			if data.Len()+count > limit {
+				return nil, fmt.Errorf("candidate_response_limit")
+			}
+			data.Write(block[:count])
+			if bytes.IndexByte(data.Bytes(), '\n') >= 0 {
+				return data.Bytes(), nil
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+func runBridge(specJSON string, timeoutS int, capBytes int) {
+	request := map[string]interface{}{
+		"argv":       []string{os.Args[0], specJSON, strconv.Itoa(timeoutS), strconv.Itoa(capBytes)},
+		"timeout_s":  timeoutS,
+	}
+	data, err := json.Marshal(request)
+	if err != nil {
+		os.Exit(2)
+	}
+	conn, err := net.DialTimeout("unix", "/ormas/bridge/socket", time.Duration(timeoutS+5)*time.Second)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ormas-go-candidate:", err)
+		os.Exit(2)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(time.Duration(timeoutS+5) * time.Second))
+	if _, err := conn.Write(append(data, '\n')); err != nil {
+		os.Exit(2)
+	}
+	raw, err := bridgeLine(conn, 1500000)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ormas-go-candidate:", err)
+		os.Exit(2)
+	}
+	var response struct {
+		Error      string `json:"error"`
+		Returncode int    `json:"returncode"`
+		Output     string `json:"output"`
+	}
+	if err := json.Unmarshal(raw, &response); err != nil {
+		os.Exit(2)
+	}
+	if response.Error != "" {
+		fmt.Fprintln(os.Stderr, "ormas-go-candidate:", response.Error)
+		os.Exit(2)
+	}
+	output, err := base64.StdEncoding.DecodeString(response.Output)
+	if err != nil {
+		os.Exit(2)
+	}
+	_, _ = os.Stdout.Write(output)
+	if response.Returncode == 0 {
+		os.Exit(0)
+	}
+	if response.Returncode == 1 {
+		os.Exit(1)
+	}
+	os.Exit(2)
+}
+
+func main() {
+	if len(os.Args) < 4 {
+		os.Exit(2)
+	}
+	timeoutS, err := strconv.Atoi(os.Args[2])
+	if err != nil || timeoutS < 1 {
+		os.Exit(2)
+	}
+	capBytes, err := strconv.Atoi(os.Args[3])
+	if err != nil || capBytes < 1 {
+		os.Exit(2)
+	}
+	if len(os.Args) > 4 && os.Args[4] == "--bridge" {
+		runBridge(os.Args[1], timeoutS, capBytes)
+		return
+	}
+	var spec driverSpec
+	if err := json.Unmarshal([]byte(os.Args[1]), &spec); err != nil {
+		os.Exit(2)
+	}
+	payload := runDirect(spec, timeoutS, capBytes)
+	emit(payload)
+	if payload.Returncode == 0 {
+		os.Exit(0)
+	}
+	if payload.Returncode == 1 {
+		os.Exit(1)
+	}
+	os.Exit(2)
+}
+'''
+
+
+def _go_fetch_dependencies(cfg, spec, clean_manifest, raw_locks, artifacts, deadline, budget, session, extraction=None):
+    extraction = extraction if extraction is not None else _ExtractionBudget(cfg)
+    used = 0
+    proxy = artifacts / 'goproxy'
+    proxy.mkdir(parents=True, exist_ok=True)
+    (artifacts / 'go_driver.go').write_text(CANDIDATE_GO_DRIVER_SOURCE)
+    for artifact in spec:
+        module = artifact['module']
+        version = artifact['version']
+        escaped_version = _go_escape(version)
+        target_dir = proxy / _go_escape(module) / '@v'
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for suffix in ('.mod', '.info', '.zip'):
+            target = target_dir / (escaped_version + suffix)
+            used += _download(_go_proxy_url(module, version, suffix), target,
+                              hosts={'proxy.golang.org'}, deadline=deadline,
+                              budget=budget - used, session=session)
+        mod_bytes = (target_dir / (escaped_version + '.mod')).read_bytes()
+        if _go_hash1([('go.mod', mod_bytes)]) != artifact['mod_h1']:
+            raise RuntimeRefusal('dependency_integrity_failed')
+        zip_bytes = (target_dir / (escaped_version + '.zip')).read_bytes()
+        if artifact['zip_h1'] not in _go_zip_hashes(zip_bytes, module, version, budget=extraction):
+            raise RuntimeRefusal('dependency_integrity_failed')
+    return used
+
+
+# --- linux-cargo-test-v1: closed Cargo.lock v3/v4 parsing, verified offline vendor ---
+_CARGO_PROFILE_ID = 'linux-cargo-test-v1'
+_CARGO_LOCK_FORMAT = 'cargo-lock-v3'
+_CARGO_REGISTRY = 'registry+https://github.com/rust-lang/crates.io-index'
+_CARGO_DOWNLOAD_HOST = 'static.crates.io'
+_CARGO_MAX_LOCK_BYTES = 4 * 1024 * 1024
+_CARGO_MAX_MANIFEST_BYTES = 1024 * 1024
+_CARGO_MAX_PACKAGES = 8192
+_CARGO_MAX_CRATE_BYTES = 128 * 1024 * 1024
+_CARGO_MAX_CRATE_MEMBER_BYTES = 64 * 1024 * 1024
+_CARGO_MAX_UNPACK_BYTES = 512 * 1024 * 1024
+_CARGO_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]*')
+_CARGO_VERSION_RE = re.compile(
+    r'[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?')
+_CARGO_CHECKSUM_RE = re.compile(r'[0-9a-f]{64}')
+_CARGO_TEST_RESULT_RE = re.compile(
+    r'^test result: (ok|FAILED)\. ([0-9]+) passed; ([0-9]+) failed; '
+    r'([0-9]+) ignored;(?: [0-9]+ measured;)?(?: [0-9]+ filtered out;)?.*$')
+
+
+class _TomlError(ValueError):
+    pass
+
+
+class _TomlParser:
+    """Strict TOML subset for Cargo manifests/locks; stdlib-only, Python 3.10+."""
+
+    _BARE_KEY = frozenset(
+        'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-')
+    _DIGITS = frozenset('0123456789')
+
+    def __init__(self, text):
+        self.text = text
+        self.length = len(text)
+        self.pos = 0
+        self.root = {}
+        self.current = self.root
+        self.explicit_tables = set()
+        self.array_tables = set()
+        self.dotted_tables = set()
+        self.inline_tables = set()
+
+    def error(self, message='invalid TOML'):
+        raise _TomlError(message)
+
+    def peek(self):
+        return self.text[self.pos] if self.pos < self.length else ''
+
+    def startswith(self, value):
+        return self.text.startswith(value, self.pos)
+
+    def skip_space(self, *, newlines):
+        while self.pos < self.length:
+            char = self.text[self.pos]
+            if char in ' \t':
+                self.pos += 1
+                continue
+            if char == '\r':
+                if self.pos + 1 < self.length and self.text[self.pos + 1] == '\n':
+                    if not newlines:
+                        return
+                    self.pos += 2
+                    continue
+                self.error()
+            if char == '\n':
+                if not newlines:
+                    return
+                self.pos += 1
+                continue
+            if char == '#':
+                end = self.text.find('\n', self.pos)
+                self.pos = self.length if end < 0 else end + (1 if newlines else 0)
+                if not newlines and end >= 0:
+                    return
+                continue
+            return
+
+    def skip_comment_to_eol(self):
+        if self.peek() == '#':
+            end = self.text.find('\n', self.pos)
+            self.pos = self.length if end < 0 else end
+
+    def parse_key(self):
+        parts = []
+        while True:
+            self.skip_space(newlines=False)
+            char = self.peek()
+            if char in ('"', "'"):
+                part = self.parse_string()
+            else:
+                start = self.pos
+                while self.peek() and self.peek() in self._BARE_KEY:
+                    self.pos += 1
+                if start == self.pos:
+                    self.error()
+                part = self.text[start:self.pos]
+            if not part:
+                self.error()
+            parts.append(part)
+            self.skip_space(newlines=False)
+            if self.peek() != '.':
+                return parts
+            self.pos += 1
+
+    def parse_string(self):
+        if self.startswith('"""'):
+            return self.parse_multiline_string('"""')
+        if self.startswith("'''"):
+            return self.parse_multiline_string("'''")
+        quote = self.peek()
+        if quote not in ('"', "'"):
+            self.error()
+        self.pos += 1
+        out = []
+        while self.pos < self.length:
+            char = self.peek()
+            if char == quote:
+                self.pos += 1
+                return ''.join(out)
+            if char in '\r\n' or ord(char) == 0x7f or (ord(char) < 0x20 and char != '\t'):
+                self.error()
+            if quote == '"' and char == '\\':
+                out.append(self.parse_escape())
+                continue
+            out.append(char)
+            self.pos += 1
+        self.error()
+
+    def parse_escape(self):
+        self.pos += 1
+        if self.pos >= self.length:
+            self.error()
+        char = self.peek()
+        self.pos += 1
+        simple = {
+            '"': '"', '\\': '\\', 'b': '\b', 't': '\t', 'n': '\n',
+            'f': '\f', 'r': '\r',
+        }
+        if char in simple:
+            return simple[char]
+        if char in ('u', 'U'):
+            count = 4 if char == 'u' else 8
+            digits = self.text[self.pos:self.pos + count]
+            if len(digits) != count or any(c not in '0123456789abcdefABCDEF' for c in digits):
+                self.error()
+            self.pos += count
+            value = int(digits, 16)
+            if value > 0x10ffff or 0xd800 <= value <= 0xdfff:
+                self.error()
+            return chr(value)
+        self.error()
+
+    def parse_multiline_string(self, delimiter):
+        quote = delimiter[0]
+        self.pos += 3
+        if self.peek() == '\r':
+            self.pos += 1
+            if self.peek() != '\n':
+                self.error()
+            self.pos += 1
+        elif self.peek() == '\n':
+            self.pos += 1
+        out = []
+        while self.pos < self.length:
+            if self.startswith(delimiter):
+                self.pos += 3
+                return ''.join(out)
+            char = self.peek()
+            if char == '\r':
+                self.pos += 1
+                if self.peek() != '\n':
+                    self.error()
+                out.append('\n')
+                self.pos += 1
+                continue
+            if quote == '"' and char == '\\':
+                if self.text[self.pos + 1:self.pos + 2] in ('\n', '\r'):
+                    self.pos += 1
+                    if self.peek() == '\r':
+                        self.pos += 1
+                        if self.peek() != '\n':
+                            self.error()
+                    if self.peek() == '\n':
+                        self.pos += 1
+                    while True:
+                        save = self.pos
+                        self.skip_space(newlines=True)
+                        if self.peek() in ('', '\n', '\r'):
+                            continue
+                        self.pos = save
+                        break
+                    continue
+                out.append(self.parse_escape())
+                continue
+            if ord(char) == 0x7f or (ord(char) < 0x20 and char not in '\t\n'):
+                self.error()
+            out.append(char)
+            self.pos += 1
+        self.error()
+
+    def parse_value(self, *, nested):
+        self.skip_space(newlines=nested)
+        char = self.peek()
+        if char in ('"', "'"):
+            return self.parse_string()
+        if char == '[':
+            return self.parse_array()
+        if char == '{':
+            return self.parse_inline_table()
+        start = self.pos
+        while self.peek() and self.peek() not in ' \t\r\n#,]}':
+            self.pos += 1
+        token = self.text[start:self.pos]
+        if token == 'true':
+            return True
+        if token == 'false':
+            return False
+        if not token:
+            self.error()
+        if token[0] in '+-':
+            sign = token[0]
+            digits = token[1:]
+        else:
+            sign = ''
+            digits = token
+        if not digits or any(c not in self._DIGITS and c != '_' for c in digits):
+            self.error()
+        if digits.startswith('_') or digits.endswith('_') or '__' in digits:
+            self.error()
+        normalized = digits.replace('_', '')
+        if not normalized.isdigit():
+            self.error()
+        if len(normalized) > 1 and normalized[0] == '0':
+            self.error()
+        try:
+            return int(sign + normalized)
+        except ValueError:
+            self.error()
+
+    def parse_array(self):
+        self.pos += 1
+        values = []
+        while True:
+            self.skip_space(newlines=True)
+            if self.peek() == ']':
+                self.pos += 1
+                return values
+            values.append(self.parse_value(nested=True))
+            self.skip_space(newlines=True)
+            if self.peek() == ',':
+                self.pos += 1
+                continue
+            if self.peek() == ']':
+                self.pos += 1
+                return values
+            self.error()
+
+    def parse_inline_table(self):
+        self.pos += 1
+        table = {}
+        self.skip_space(newlines=False)
+        if self.peek() == '}':
+            self.pos += 1
+            return table
+        while True:
+            path = self.parse_key()
+            self.skip_space(newlines=False)
+            if self.peek() != '=':
+                self.error()
+            self.pos += 1
+            value = self.parse_value(nested=False)
+            self.assign(table, path, value)
+            self.skip_space(newlines=False)
+            if self.peek() == '}':
+                self.pos += 1
+                return table
+            if self.peek() != ',':
+                self.error()
+            self.pos += 1
+            self.skip_space(newlines=False)
+
+    def assign(self, table, path, value, *, dotted=True):
+        for part in path[:-1]:
+            child = table.get(part)
+            if child is None:
+                child = {}
+                table[part] = child
+                if dotted:
+                    self.dotted_tables.add(id(child))
+            elif id(child) in self.inline_tables or not isinstance(child, dict):
+                self.error()
+            table = child
+        if path[-1] in table:
+            self.error()
+        if isinstance(value, dict):
+            self.inline_tables.add(id(value))
+        table[path[-1]] = value
+
+    def descend_table(self, path, *, array):
+        table = self.root
+        walked = []
+        for part in path[:-1]:
+            walked.append(part)
+            child = table.get(part)
+            if child is None:
+                child = {}
+                table[part] = child
+            elif isinstance(child, list):
+                if tuple(walked) not in self.array_tables or not child:
+                    self.error()
+                child = child[-1]
+            elif id(child) in self.inline_tables or not isinstance(child, dict):
+                self.error()
+            table = child
+        leaf = path[-1]
+        walked.append(leaf)
+        key = tuple(walked)
+        if array:
+            existing = table.get(leaf)
+            if existing is None:
+                existing = []
+                table[leaf] = existing
+                self.array_tables.add(key)
+            elif key not in self.array_tables or not isinstance(existing, list):
+                self.error()
+            child = {}
+            existing.append(child)
+            return child
+        if key in self.array_tables:
+            self.error()
+        existing = table.get(leaf)
+        if existing is None:
+            existing = {}
+            table[leaf] = existing
+        elif isinstance(existing, list) or not isinstance(existing, dict):
+            self.error()
+        if id(existing) in self.dotted_tables or id(existing) in self.inline_tables:
+            self.error()
+        if id(existing) in self.explicit_tables:
+            self.error()
+        self.explicit_tables.add(id(existing))
+        return existing
+
+    def parse_header(self):
+        if self.startswith('[['):
+            self.pos += 2
+            path = self.parse_key()
+            self.skip_space(newlines=False)
+            if not self.startswith(']]'):
+                self.error()
+            self.pos += 2
+            self.current = self.descend_table(path, array=True)
+            return
+        self.pos += 1
+        path = self.parse_key()
+        self.skip_space(newlines=False)
+        if self.peek() != ']':
+            self.error()
+        self.pos += 1
+        self.current = self.descend_table(path, array=False)
+
+    def parse(self):
+        while True:
+            self.skip_space(newlines=True)
+            if self.pos >= self.length:
+                return self.root
+            if self.peek() == '[':
+                self.parse_header()
+            else:
+                path = self.parse_key()
+                self.skip_space(newlines=False)
+                if self.peek() != '=':
+                    self.error()
+                self.pos += 1
+                value = self.parse_value(nested=False)
+                self.assign(self.current, path, value)
+            self.skip_space(newlines=False)
+            self.skip_comment_to_eol()
+            if self.pos >= self.length:
+                return self.root
+            if self.peek() == '\r':
+                self.pos += 1
+                if self.peek() != '\n':
+                    self.error()
+            if self.peek() == '\n':
+                self.pos += 1
+                continue
+            self.error()
+
+
+def _toml_loads(text):
+    if not isinstance(text, str):
+        raise _TomlError('invalid TOML')
+    return _TomlParser(text).parse()
+
+
+def _cargo_toml(raw, *, kind):
+    if kind == 'manifest':
+        refusal, limit = 'unsupported_cargo_manifest', _CARGO_MAX_MANIFEST_BYTES
+    else:
+        refusal, limit = 'unsupported_cargo_lock', _CARGO_MAX_LOCK_BYTES
+    if not isinstance(raw, bytes) or not raw or len(raw) > limit:
+        raise RuntimeRefusal(refusal)
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        raise RuntimeRefusal(refusal) from None
+    if text.startswith('\ufeff') or '\x00' in text:
+        raise RuntimeRefusal(refusal)
+    try:
+        value = _toml_loads(text)
+    except (TypeError, ValueError):
+        raise RuntimeRefusal(refusal) from None
+    if not isinstance(value, dict):
+        raise RuntimeRefusal(refusal)
+    return value
+
+
+def _cargo_safe_relative(value, *, directory=False):
+    if not isinstance(value, str) or not value or len(value) > 1024:
+        return False
+    if value.startswith(('/', '~')) or '\\' in value or '\x00' in value:
+        return False
+    if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in value):
+        return False
+    parts = value.split('/')
+    if any(part in ('', '..', '.git') for part in parts):
+        return False
+    if directory:
+        return all(part != '..' for part in parts)
+    return '..' not in parts
+
+
+def _cargo_dependency_paths(table, paths):
+    if not isinstance(table, dict):
+        raise RuntimeRefusal('unsupported_cargo_manifest')
+    for name, requirement in table.items():
+        if not isinstance(name, str) or _CARGO_NAME_RE.fullmatch(name) is None:
+            raise RuntimeRefusal('unsupported_cargo_manifest')
+        if isinstance(requirement, str):
+            if not requirement or len(requirement) > 512:
+                raise RuntimeRefusal('unsupported_cargo_manifest')
+            continue
+        if not isinstance(requirement, dict):
+            raise RuntimeRefusal('unsupported_cargo_manifest')
+        if 'git' in requirement:
+            raise RuntimeRefusal('unsupported_cargo_source')
+        if 'path' in requirement:
+            path = requirement['path']
+            if not _cargo_safe_relative(path, directory=True):
+                raise RuntimeRefusal('invalid_cargo_path')
+            paths.add(path)
+        registry = requirement.get('registry')
+        if registry is not None and registry != 'crates-io':
+            raise RuntimeRefusal('unsupported_cargo_source')
+        if 'version' in requirement and (
+                not isinstance(requirement['version'], str)
+                or not requirement['version'] or len(requirement['version']) > 512):
+            raise RuntimeRefusal('unsupported_cargo_manifest')
+
+
+def _cargo_manifest_paths(raw, *, include_workspace=False):
+    """Validate source declarations; return in-repo path dependencies (and workspace members)."""
+    manifest = _cargo_toml(raw, kind='manifest')
+    paths = set()
+    workspace_paths = set()
+    for key in ('dependencies', 'dev-dependencies', 'build-dependencies'):
+        _cargo_dependency_paths(manifest.get(key, {}), paths)
+    workspace = manifest.get('workspace', {})
+    if not isinstance(workspace, dict):
+        raise RuntimeRefusal('unsupported_cargo_manifest')
+    _cargo_dependency_paths(workspace.get('dependencies', {}), paths)
+    for section in ('members', 'exclude'):
+        values = workspace.get(section, [])
+        if not isinstance(values, list) or any(
+                not _cargo_safe_relative(value, directory=True) for value in values):
+            raise RuntimeRefusal('invalid_cargo_path')
+        if section == 'members':
+            workspace_paths.update(values)
+    target = manifest.get('target', {})
+    if not isinstance(target, dict):
+        raise RuntimeRefusal('unsupported_cargo_manifest')
+    for table in target.values():
+        if not isinstance(table, dict):
+            raise RuntimeRefusal('unsupported_cargo_manifest')
+        for key in ('dependencies', 'dev-dependencies', 'build-dependencies'):
+            _cargo_dependency_paths(table.get(key, {}), paths)
+    for section in ('patch', 'replace', 'source'):
+        if manifest.get(section):
+            raise RuntimeRefusal('unsupported_cargo_source')
+    return paths | workspace_paths if include_workspace else paths
+
+
+def _cargo_validate_checkout_paths(candidate, raw):
+    """Path/workspace dependencies must stay inside the checkout and exist."""
+    root = Path(candidate).resolve()
+    for relative in _cargo_manifest_paths(raw, include_workspace=True):
+        if any(char in relative for char in '*?['):
+            targets = list(root.glob(relative))
+            if not targets:
+                raise RuntimeRefusal('invalid_cargo_path')
+        else:
+            targets = [root / relative]
+        for target in targets:
+            if target.is_symlink() or not target.is_dir():
+                raise RuntimeRefusal('invalid_cargo_path')
+            try:
+                target.resolve().relative_to(root)
+            except (OSError, ValueError):
+                raise RuntimeRefusal('invalid_cargo_path') from None
+            if not (target / 'Cargo.toml').is_file():
+                raise RuntimeRefusal('invalid_cargo_path')
+
+
+def _cargo_lock_dependency(value):
+    if not isinstance(value, str) or not value or len(value) > 2048:
+        raise RuntimeRefusal('unsupported_cargo_lock')
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise RuntimeRefusal('unsupported_cargo_lock')
+    match = re.fullmatch(r'([^ ]+)(?: ([^ ]+))?(?: \((.+)\))?', value)
+    if match is None:
+        raise RuntimeRefusal('unsupported_cargo_lock')
+    name, version, source = match.groups()
+    if _CARGO_NAME_RE.fullmatch(name) is None:
+        raise RuntimeRefusal('unsupported_cargo_lock')
+    if version is not None and _CARGO_VERSION_RE.fullmatch(version) is None:
+        raise RuntimeRefusal('unsupported_cargo_lock')
+    if source is not None and source != _CARGO_REGISTRY:
+        raise RuntimeRefusal('unsupported_cargo_source')
+    return name, version, source
+
+
+def _cargo_dependency_spec(locks):
+    """Closed Cargo dependency declaration: Cargo.toml sources + Cargo.lock pins."""
+    if not isinstance(locks, dict):
+        raise RuntimeRefusal('unsupported_cargo_lock')
+    if 'Cargo.toml' not in locks:
+        raise RuntimeRefusal('missing_cargo_manifest')
+    if 'Cargo.lock' not in locks:
+        raise RuntimeRefusal('missing_cargo_lock')
+    if set(locks) != {'Cargo.toml', 'Cargo.lock'}:
+        raise RuntimeRefusal('unsupported_cargo_lock')
+    path_dependencies = _cargo_manifest_paths(locks['Cargo.toml'])
+    lock = _cargo_toml(locks['Cargo.lock'], kind='lock')
+    if set(lock) - {'version', 'package', 'metadata'}:
+        raise RuntimeRefusal('unsupported_cargo_lock')
+    if type(lock.get('version')) is not int or lock['version'] not in {3, 4}:
+        raise RuntimeRefusal('unsupported_cargo_lock')
+    if lock.get('metadata'):
+        # Legacy metadata may not introduce a second, unverified checksum source.
+        metadata = lock['metadata']
+        if not isinstance(metadata, dict) or any(
+                not isinstance(key, str) or not key.startswith('checksum ')
+                or not isinstance(value, str)
+                or _CARGO_CHECKSUM_RE.fullmatch(value) is None
+                for key, value in metadata.items()):
+            raise RuntimeRefusal('unsupported_cargo_lock')
+    packages = lock.get('package')
+    if not isinstance(packages, list) or not packages or len(packages) > _CARGO_MAX_PACKAGES:
+        raise RuntimeRefusal('unsupported_cargo_lock')
+    artifacts = []
+    seen = set()
+    local_packages = set()
+    for entry in packages:
+        if not isinstance(entry, dict) or set(entry) - {'name', 'version', 'source', 'checksum', 'dependencies'}:
+            raise RuntimeRefusal('unsupported_cargo_lock')
+        name, version = entry.get('name'), entry.get('version')
+        if (not isinstance(name, str) or _CARGO_NAME_RE.fullmatch(name) is None
+                or not isinstance(version, str)
+                or _CARGO_VERSION_RE.fullmatch(version) is None):
+            raise RuntimeRefusal('unsupported_cargo_lock')
+        source = entry.get('source')
+        checksum = entry.get('checksum')
+        dependencies = entry.get('dependencies', [])
+        if not isinstance(dependencies, list):
+            raise RuntimeRefusal('unsupported_cargo_lock')
+        for dependency in dependencies:
+            _cargo_lock_dependency(dependency)
+        if source is None:
+            if checksum is not None:
+                raise RuntimeRefusal('invalid_cargo_checksum')
+            local_packages.add(name)
+            continue
+        if not isinstance(source, str) or source != _CARGO_REGISTRY:
+            raise RuntimeRefusal('unsupported_cargo_source')
+        if checksum is None:
+            raise RuntimeRefusal('missing_cargo_checksum')
+        if not isinstance(checksum, str) or _CARGO_CHECKSUM_RE.fullmatch(checksum) is None:
+            raise RuntimeRefusal('invalid_cargo_checksum')
+        identity = (name, version, source)
+        if identity in seen:
+            raise RuntimeRefusal('unsupported_cargo_lock')
+        seen.add(identity)
+        artifacts.append({'name': name, 'version': version, 'checksum': checksum})
+    if path_dependencies and not local_packages:
+        raise RuntimeRefusal('unsupported_cargo_lock')
+    return artifacts, None
+
+
+def _cargo_crate_url(name, version):
+    if _CARGO_NAME_RE.fullmatch(name or '') is None or _CARGO_VERSION_RE.fullmatch(version or '') is None:
+        raise RuntimeRefusal('invalid_cargo_crate')
+    return 'https://' + _CARGO_DOWNLOAD_HOST + '/crates/' + name + '/' + name + '-' + version + '.crate'
+
+
+def _cargo_extract_crate(data, destination, *, name, version, checksum, budget=None):
+    budget = budget if budget is not None else _ExtractionBudget()
+    if len(data) > _CARGO_MAX_CRATE_BYTES:
+        raise RuntimeRefusal('invalid_cargo_crate')
+    prefix = name + '-' + version + '/'
+    files = {}
+    total = 0
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    try:
+        archive = tarfile.open(
+            fileobj=io.BytesIO(data), mode='r|gz',
+            tarinfo=_make_bounded_tarinfo(budget))
+    except (OSError, tarfile.TarError):
+        raise RuntimeRefusal('invalid_cargo_crate') from None
+    with archive:
+        for member in _iter_tar_stream(archive, 'invalid_cargo_crate'):
+            if member.isdir():
+                budget.reserve(0, 1)
+                continue
+            if not member.isfile() or member.issym() or member.islnk():
+                raise RuntimeRefusal('invalid_cargo_crate')
+            if not member.name.startswith(prefix):
+                raise RuntimeRefusal('invalid_cargo_crate')
+            relative = member.name[len(prefix):]
+            if not _cargo_safe_relative(relative):
+                raise RuntimeRefusal('invalid_cargo_crate')
+            if member.size < 0 or member.size > _CARGO_MAX_CRATE_MEMBER_BYTES:
+                raise RuntimeRefusal('invalid_cargo_crate')
+            total += member.size
+            if total > _CARGO_MAX_UNPACK_BYTES:
+                raise RuntimeRefusal('invalid_cargo_crate')
+            if relative == '.cargo-checksum.json':
+                budget.reserve(member.size, 1)
+                continue
+            try:
+                source = archive.extractfile(member)
+            except (OSError, tarfile.TarError):
+                raise RuntimeRefusal('invalid_cargo_crate') from None
+            fd, temporary = _temporary_member(destination)
+            try:
+                with os.fdopen(fd, 'wb') as output:
+                    digest = _stream_member(
+                        source, output, size=member.size, budget=budget,
+                        refusal='invalid_cargo_crate')
+                _commit_member(
+                    temporary, destination / relative,
+                    0o755 if member.mode & 0o111 else 0o644)
+            except Exception:
+                try:
+                    temporary.unlink()
+                except OSError:
+                    pass
+                raise
+            files[relative] = digest
+    if 'Cargo.toml' not in files:
+        raise RuntimeRefusal('invalid_cargo_crate')
+    (destination / '.cargo-checksum.json').write_text(json.dumps(
+        {'files': files, 'package': checksum}, sort_keys=True, separators=(',', ':')))
+
+
+def _cargo_fetch_dependencies(cfg, spec, clean_manifest, raw_locks, artifacts, deadline, budget, session, candidate=None, extraction=None):
+    extraction = extraction if extraction is not None else _ExtractionBudget(cfg)
+    used = 0
+    vendor = artifacts / 'cargo-vendor'
+    vendor.mkdir(parents=True, exist_ok=True)
+    (artifacts / 'cargo_driver.rs').write_text(CANDIDATE_CARGO_DRIVER_SOURCE)
+    config = (
+        '[source.crates-io]\n'
+        'replace-with = "vendored-sources"\n\n'
+        '[source.vendored-sources]\n'
+        'directory = "/work/.ormas-cargo-vendor"\n\n'
+        '[build]\n'
+        'jobs = 2\n'
+        'target-dir = "/tmp/ormas-cargo-target"\n\n'
+        '[net]\n'
+        'offline = true\n'
+    )
+    (artifacts / 'cargo_config.toml').write_text(config)
+    if candidate is not None:
+        candidate = Path(candidate)
+        _cargo_validate_checkout_paths(candidate, raw_locks['Cargo.toml'])
+    if not spec:
+        return used
+    names = {}
+    for artifact in spec:
+        names[artifact['name']] = names.get(artifact['name'], 0) + 1
+    for index, artifact in enumerate(spec):
+        name, version = artifact['name'], artifact['version']
+        target = artifacts / ('cargo-crate-' + str(index) + '.crate')
+        used += _download(_cargo_crate_url(name, version), target,
+                          hosts={_CARGO_DOWNLOAD_HOST}, deadline=deadline,
+                          budget=budget - used, session=session)
+        data = target.read_bytes()
+        if len(data) > _CARGO_MAX_CRATE_BYTES:
+            raise RuntimeRefusal('invalid_cargo_crate')
+        if hashlib.sha256(data).hexdigest() != artifact['checksum']:
+            raise RuntimeRefusal('dependency_integrity_failed')
+        directory = name if names[name] == 1 else name + '-' + version
+        _cargo_extract_crate(data, vendor / directory, name=name, version=version,
+                             checksum=artifact['checksum'], budget=extraction)
+        target.unlink()
+    return used
+
+
+def _cargo_test_selector(value):
+    if not isinstance(value, str) or not value or len(value) > 512:
+        raise RuntimeRefusal('invalid_cargo_test_selector')
+    if value.startswith(('/', '~', '-')) or '\\' in value:
+        raise RuntimeRefusal('invalid_cargo_test_selector')
+    if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in value):
+        raise RuntimeRefusal('invalid_cargo_test_selector')
+    if any(meta in value for meta in ('&&', '||', ';', '|', '&', '<', '>', '`', '$(', '${')):
+        raise RuntimeRefusal('invalid_cargo_test_selector')
+    if value in {'tests', 'src'}:
+        return value
+    if '..' in value.split('/') or any(part in ('', '.', '.git') for part in value.split('/')):
+        raise RuntimeRefusal('invalid_cargo_test_selector')
+    if not value.endswith('.rs'):
+        raise RuntimeRefusal('invalid_cargo_test_selector')
+    if not (value.startswith('tests/') or value.startswith('src/')):
+        raise RuntimeRefusal('invalid_cargo_test_selector')
+    return value
+
+
+def _cargo_test_arguments(args):
+    """Parse closed `cargo test` options; return (options, selectors, harness)."""
+    options = []
+    selectors = []
+    harness = []
+    index = 0
+    positional = None
+    after_dashdash = False
+    while index < len(args):
+        argument = args[index]
+        if after_dashdash:
+            harness.append(argument)
+            index += 1
+            continue
+        if argument == '--':
+            after_dashdash = True
+            index += 1
+            continue
+        if argument in {'--offline', '--locked', '--frozen', '--message-format=json'}:
+            index += 1
+            continue
+        if argument in {'--no-fail-fast', '--workspace', '--all-features', '--no-default-features',
+                        '--lib', '--bins', '--tests'}:
+            if argument in {'--lib', '--bins', '--tests'}:
+                selector = {'--lib': 'src/lib.rs', '--bins': 'src/main.rs', '--tests': 'tests'}[argument]
+                if selector not in selectors:
+                    selectors.append(selector)
+            if argument not in options:
+                options.append(argument)
+            index += 1
+            continue
+        if argument in {'--package', '-p', '--exclude', '--features'}:
+            if index + 1 >= len(args):
+                raise RuntimeRefusal('unsupported_cargo_test_option')
+            value = args[index + 1]
+            if (not value or len(value) > 512 or value.startswith('-')
+                    or re.fullmatch(r'[A-Za-z0-9_./?+ -]+', value) is None
+                    or '..' in value.split('/') or '\\' in value):
+                raise RuntimeRefusal('unsupported_cargo_test_option')
+            options.extend([argument, value])
+            index += 2
+            continue
+        if argument.startswith('--package=') or argument.startswith('--exclude=') or argument.startswith('--features='):
+            flag, value = argument.split('=', 1)
+            if (not value or len(value) > 512 or value.startswith('-')
+                    or re.fullmatch(r'[A-Za-z0-9_./?+ -]+', value) is None
+                    or '..' in value.split('/') or '\\' in value):
+                raise RuntimeRefusal('unsupported_cargo_test_option')
+            options.extend([flag, value])
+            index += 2
+            continue
+        if argument == '--test' or argument.startswith('--test='):
+            if argument == '--test':
+                index += 1
+                if index >= len(args):
+                    raise RuntimeRefusal('unsupported_cargo_test_option')
+                name = args[index]
+            else:
+                name = argument.split('=', 1)[1]
+            if re.fullmatch(r'[A-Za-z0-9_-]+', name or '') is None:
+                raise RuntimeRefusal('unsupported_cargo_test_option')
+            selector = 'tests/' + name + '.rs'
+            if selector not in selectors:
+                selectors.append(selector)
+            options.extend(['--test', name])
+            index += 1
+            continue
+        if argument.startswith('-'):
+            raise RuntimeRefusal('unsupported_cargo_test_option')
+        if positional is not None:
+            raise RuntimeRefusal('unsupported_cargo_test_option')
+        if (len(argument) > 256 or re.fullmatch(r'[A-Za-z0-9_:.@+-]+', argument) is None
+                or '..' in argument):
+            raise RuntimeRefusal('unsupported_cargo_test_option')
+        positional = argument
+        index += 1
+    if harness:
+        allowed = {'--format=terse', '--test-threads=1', '-q', '--quiet'}
+        index = 0
+        while index < len(harness):
+            value = harness[index]
+            if value == '--format' and index + 1 < len(harness) and harness[index + 1] == 'terse':
+                index += 2
+                continue
+            if value == '--test-threads' and index + 1 < len(harness) and harness[index + 1] == '1':
+                index += 2
+                continue
+            if value not in allowed:
+                raise RuntimeRefusal('unsupported_cargo_test_option')
+            index += 1
+    if positional is not None:
+        options.append(positional)
+    return options, selectors, harness
+
+
+def cargo_test_selectors(argv):
+    """Target selectors from a `cargo test` argv (canonical offline form included)."""
+    if not isinstance(argv, list) or len(argv) < 2 or argv[:2] != ['cargo', 'test']:
+        raise RuntimeRefusal('unsupported_profile_command')
+    return list(_cargo_test_arguments(list(argv[2:]))[1])
+
+
+def _cargo_source_has_tests(text):
+    if isinstance(text, bytes):
+        try:
+            text = text.decode('utf-8')
+        except UnicodeDecodeError:
+            return False
+    if not isinstance(text, str):
+        return False
+    return re.search(r'#\s*\[\s*(?:test\b|cfg\s*\(\s*test\s*\)\s*\])', text) is not None
+
+
+def cargo_test_files(root, selectors):
+    """Expand validated Cargo test selectors to repository test files."""
+    root = Path(root)
+    names = set()
+    for selector in selectors or ['tests', 'src']:
+        _cargo_test_selector(selector)
+        if selector == 'tests':
+            base = root / 'tests'
+            if base.is_dir():
+                for path in base.glob('*.rs'):
+                    if path.is_file() and not path.is_symlink():
+                        names.add(path.relative_to(root).as_posix())
+                for path in base.glob('*/main.rs'):
+                    if path.is_file() and not path.is_symlink():
+                        names.add(path.relative_to(root).as_posix())
+            continue
+        if selector == 'src':
+            base = root / 'src'
+            candidates = base.rglob('*.rs') if base.is_dir() else ()
+        else:
+            target = root / selector
+            if not target.is_file() or target.is_symlink():
+                continue
+            if selector.startswith('src/'):
+                try:
+                    body = target.read_bytes()
+                except OSError:
+                    continue
+                if not _cargo_source_has_tests(body):
+                    continue
+            names.add(selector)
+            continue
+        for path in candidates:
+            if not path.is_file() or path.is_symlink():
+                continue
+            try:
+                body = path.read_bytes()
+            except OSError:
+                continue
+            if _cargo_source_has_tests(body):
+                names.add(path.relative_to(root).as_posix())
+    return sorted(names)
+
+
+def _cargo_structured_test_argv(cfg, candidate, report_path):
+    if not isinstance(cfg, dict) or cfg.get('profile_id') != _CARGO_PROFILE_ID:
+        raise RuntimeRefusal('unsupported_profile_command')
+    argv = cfg.get('argv')
+    if not isinstance(argv, list) or len(argv) < 2 or argv[:2] != ['cargo', 'test']:
+        raise RuntimeRefusal('unsupported_profile_command')
+    options, _selectors, _harness = _cargo_test_arguments(argv[2:])
+    command = ['cargo', 'test', '--offline', '--locked', '--message-format=json',
+               '--no-fail-fast'] + options
+    command += ['--', '--format=terse', '--test-threads=1']
+    return command, 'cargo-json'
+
+
+def _cargo_test_outcomes(raw):
+    if isinstance(raw, bytes):
+        try:
+            text = raw.decode('utf-8')
+        except UnicodeDecodeError:
+            return None
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        return None
+    build_success = False
+    build_finished = False
+    results = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        if line.startswith('{'):
+            try:
+                message = json.loads(line)
+            except ValueError:
+                return None
+            if not isinstance(message, dict):
+                return None
+            if message.get('reason') == 'build-finished':
+                if type(message.get('success')) is not bool:
+                    return None
+                build_finished = True
+                build_success = message['success']
+            continue
+        match = _CARGO_TEST_RESULT_RE.match(line)
+        if match is not None:
+            status, passed, failed, ignored = match.groups()
+            results.append((status, int(passed), int(failed), int(ignored)))
+    if not build_finished or not build_success or not results:
+        return None
+    return results
+
+
+def cargo_test_counts(raw):
+    """Test-target and test counts from deterministic cargo test output."""
+    results = _cargo_test_outcomes(raw)
+    if results is None:
+        return None
+    return {
+        'targets': len(results),
+        'target_pass': sum(status == 'ok' for status, _p, _f, _i in results),
+        'target_fail': sum(status == 'FAILED' for status, _p, _f, _i in results),
+        'tests': sum(passed + failed + ignored for _s, passed, failed, ignored in results),
+        'test_pass': sum(passed for _s, passed, _f, _i in results),
+        'test_fail': sum(failed for _s, _p, failed, _i in results),
+        'test_skip': sum(ignored for _s, _p, _f, ignored in results),
+    }
+
+
+def _cargo_structured_result(raw):
+    results = _cargo_test_outcomes(raw)
+    if results is None:
+        return 'setup'
+    if any(status == 'FAILED' or failed for status, _passed, failed, _ignored in results):
+        return 'assertion'
+    if any(passed for _status, passed, _failed, _ignored in results):
+        return 'pass'
+    return 'setup'
+
+
+def _cargo_result_report(kind, raw, *, allow_missing=False):
+    """Unwrap the trusted Cargo driver envelope; never infer evidence from logs."""
+    if kind != 'cargo-json':
+        raise RuntimeRefusal('structured_test_report_missing')
+    try:
+        payload = json.loads(raw)
+        if (not isinstance(payload, dict)
+                or set(payload) != {'returncode', 'stdout', 'stderr', 'report'}
+                or type(payload['returncode']) is not int
+                or not isinstance(payload['stdout'], str)
+                or not isinstance(payload['stderr'], str)
+                or not (payload['report'] is None or isinstance(payload['report'], str))):
+            raise ValueError
+    except (ValueError, TypeError, UnicodeError):
+        raise RuntimeRefusal('structured_test_report_missing') from None
+    if payload['report'] is None:
+        if not allow_missing:
+            raise RuntimeRefusal('structured_test_report_missing')
+        return None, payload
+    return payload['report'].encode(), payload
+
+
+# Candidate-side driver for Graded plain `cargo test` commands. The verifier
+# executes the same binary with --bridge; the candidate runs the actual test.
+# It is compiled offline during install from stdlib-only Rust source.
+CANDIDATE_CARGO_DRIVER_SOURCE = r'''use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+
+fn kill_group(pid: i32) {
+    if pid > 0 { unsafe { kill(-pid, 9); } }
+}
+
+fn json_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn emit(returncode: i32, stderr: &str, report: Option<&str>) {
+    let report_json = match report {
+        Some(value) => format!("\"{}\"", json_escape(value)),
+        None => "null".to_string(),
+    };
+    println!("{{\"returncode\":{},\"stdout\":\"\",\"stderr\":\"{}\",\"report\":{}}}",
+             returncode, json_escape(stderr), report_json);
+}
+
+fn base64_decode(value: &str) -> Option<Vec<u8>> {
+    let mut table = [255u8; 256];
+    for (index, byte) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        .iter().enumerate() { table[*byte as usize] = index as u8; }
+    let bytes = value.as_bytes();
+    if bytes.len() % 4 != 0 { return None; }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let mut index = 0;
+    while index < bytes.len() {
+        let a = table[bytes[index] as usize];
+        let b = table[bytes[index + 1] as usize];
+        if a == 255 || b == 255 { return None; }
+        let pad2 = bytes[index + 2] == b'=';
+        let pad3 = bytes[index + 3] == b'=';
+        let c = if pad2 { 0 } else { table[bytes[index + 2] as usize] };
+        let d = if pad3 { 0 } else { table[bytes[index + 3] as usize] };
+        if c == 255 || d == 255 || (pad2 && !pad3) { return None; }
+        out.push((a << 2) | (b >> 4));
+        if !pad2 { out.push((b << 4) | (c >> 2)); }
+        if !pad3 { out.push((c << 6) | d); }
+        index += 4;
+    }
+    Some(out)
+}
+
+fn json_string_field(raw: &str, key: &str) -> Option<String> {
+    let marker = format!("\"{}\"", key);
+    let start = raw.find(&marker)? + marker.len();
+    let rest = &raw[start..];
+    let colon = rest.find(':')?;
+    let mut chars = rest[colon + 1..].trim_start().chars();
+    if chars.next()? != '"' { return None; }
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                _ => return None,
+            },
+            value => out.push(value),
+        }
+    }
+    None
+}
+
+fn json_int_field(raw: &str, key: &str) -> Option<i32> {
+    let marker = format!("\"{}\"", key);
+    let start = raw.find(&marker)? + marker.len();
+    let rest = &raw[start..];
+    let colon = rest.find(':')?;
+    let digits: String = rest[colon + 1..].trim_start().chars()
+        .take_while(|value| value.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn run_bridge(argv: &[String], timeout_s: i32) -> ! {
+    let mut request = String::from("{\"argv\":[");
+    for (index, value) in argv.iter().enumerate() {
+        if index > 0 { request.push(','); }
+        request.push('"');
+        request.push_str(&json_escape(value));
+        request.push('"');
+    }
+    request.push_str("],\"timeout_s\":");
+    request.push_str(&timeout_s.to_string());
+    request.push('}');
+    let mut stream = match std::os::unix::net::UnixStream::connect("/ormas/bridge/socket") {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("ormas-cargo-candidate: {}", error);
+            std::process::exit(2);
+        }
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs((timeout_s + 5) as u64)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs((timeout_s + 5) as u64)));
+    if stream.write_all(request.as_bytes()).and_then(|_| stream.write_all(b"\n")).is_err() {
+        std::process::exit(2);
+    }
+    let mut raw = Vec::new();
+    let mut block = [0u8; 4096];
+    loop {
+        match stream.read(&mut block) {
+            Ok(0) => break,
+            Ok(count) => {
+                raw.extend_from_slice(&block[..count]);
+                if raw.len() > 1500000 { std::process::exit(2); }
+                if raw.last() == Some(&b'\n') { break; }
+            }
+            Err(_) => std::process::exit(2),
+        }
+    }
+    let text = String::from_utf8_lossy(&raw).to_string();
+    if let Some(error) = json_string_field(&text, "error") {
+        if !error.is_empty() {
+            eprintln!("ormas-cargo-candidate: {}", error);
+            std::process::exit(2);
+        }
+    }
+    let returncode = match json_int_field(&text, "returncode") {
+        Some(value) => value,
+        None => std::process::exit(2),
+    };
+    let encoded = match json_string_field(&text, "output") {
+        Some(value) => value,
+        None => std::process::exit(2),
+    };
+    let output = match base64_decode(&encoded) {
+        Some(value) => value,
+        None => std::process::exit(2),
+    };
+    let _ = std::io::stdout().write_all(&output);
+    if returncode == 0 { std::process::exit(0); }
+    if returncode == 1 { std::process::exit(1); }
+    std::process::exit(2);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 5 { std::process::exit(2); }
+    let timeout_s: i32 = match args[1].parse() { Ok(value) if value > 0 => value, _ => std::process::exit(2) };
+    let cap: usize = match args[2].parse() { Ok(value) if value > 0 => value, _ => std::process::exit(2) };
+    let bridge = args.last().map(String::as_str) == Some("--bridge");
+    let end = if bridge { args.len() - 1 } else { args.len() };
+    let command: Vec<String> = args[3..end].to_vec();
+    if command.is_empty() || command.iter().any(|value| value.is_empty()) {
+        std::process::exit(2);
+    }
+    if bridge {
+        let mut invocation = vec![args[0].clone(), args[1].clone(), args[2].clone()];
+        invocation.extend(command.iter().cloned());
+        run_bridge(&invocation, timeout_s);
+    }
+    let mut child = match Command::new(&command[0])
+        .args(&command[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn() {
+            Ok(value) => value,
+            Err(error) => {
+                emit(127, &error.to_string(), Some(""));
+                std::process::exit(2);
+            }
+        };
+    let pid = child.id() as i32;
+    let total = Arc::new(AtomicUsize::new(0));
+    let exceeded = Arc::new(AtomicBool::new(false));
+    let stdout = Arc::new(Mutex::new(Vec::new()));
+    let stderr = Arc::new(Mutex::new(Vec::new()));
+    fn drain<R: Read + Send + 'static>(mut stream: R, target: Arc<Mutex<Vec<u8>>>,
+            total: Arc<AtomicUsize>, exceeded: Arc<AtomicBool>, cap: usize, pid: i32) {
+        let mut block = [0u8; 8192];
+        loop {
+            match stream.read(&mut block) {
+                Ok(0) => break,
+                Ok(count) => {
+                    let previous = total.fetch_add(count, Ordering::SeqCst);
+                    if previous + count > cap {
+                        exceeded.store(true, Ordering::SeqCst);
+                        kill_group(pid);
+                        break;
+                    }
+                    if let Ok(mut output) = target.lock() {
+                        output.extend_from_slice(&block[..count]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    let mut readers = Vec::new();
+    if let Some(stream) = child.stdout.take() {
+        readers.push(thread::spawn({
+            let total = total.clone(); let exceeded = exceeded.clone(); let target = stdout.clone();
+            move || drain(stream, target, total, exceeded, cap, pid)
+        }));
+    }
+    if let Some(stream) = child.stderr.take() {
+        readers.push(thread::spawn({
+            let total = total.clone(); let exceeded = exceeded.clone(); let target = stderr.clone();
+            move || drain(stream, target, total, exceeded, cap, pid)
+        }));
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let waiter = thread::spawn(move || {
+        let status = child.wait();
+        let _ = sender.send(status);
+    });
+    let mut timed_out = false;
+    let status = match receiver.recv_timeout(Duration::from_secs(timeout_s as u64)) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            timed_out = true;
+            kill_group(pid);
+            receiver.recv().ok()
+        }
+    };
+    let _ = waiter.join();
+    for reader in readers { let _ = reader.join(); }
+    let stdout = String::from_utf8_lossy(&stdout.lock().unwrap()).to_string();
+    let mut stderr = String::from_utf8_lossy(&stderr.lock().unwrap()).to_string();
+    let raw_code = match status {
+        Some(Ok(value)) => value.code().unwrap_or(128),
+        _ => 127,
+    };
+    let returncode = if timed_out { 124 } else if exceeded.load(Ordering::SeqCst) { 125 }
+        else if raw_code == 0 { 0 } else { 1 };
+    if raw_code == 127 && stderr.is_empty() { stderr = "cargo_spawn_failed".to_string(); }
+    emit(returncode, &stderr, Some(&stdout));
+    if returncode == 0 { std::process::exit(0); }
+    if returncode == 1 { std::process::exit(1); }
+    std::process::exit(2);
+}
+'''
 
 
 if __name__ == "__main__":

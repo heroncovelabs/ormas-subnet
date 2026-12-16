@@ -33,7 +33,11 @@ from urllib.parse import urlsplit
 from ._trusted_tools import TrustedExecutableUnavailable, trusted_executable
 from .verifier_runtime import (
     RuntimeRefusal,
+    cargo_test_files,
+    cargo_test_selectors,
     dependency_spec,
+    go_test_files,
+    go_test_selectors,
     structured_test_argv,
     validate_service,
     validate_repository_gitlinks,
@@ -87,6 +91,10 @@ _ACTIVE_VERIFIER_COMPILERS = frozenset({
     'cd0f811494e2a45541b53e88595a51c7e3f994736158626449ba50feabfadcc1',
     # Rootless Node candidates mount only their readable driver; prior Graded compilers stay active.
     '5ab81d70cf2ee7b4410208a90174817d34553e45cbf6dacf3a1590a5e22e2596',
+    # 2026-12-14.1: served Node/TS pnpm lock v9, Go modules, Rust cargo and 128 MiB source caps.
+    '11affe15327aad82f5f3df2aea9466d8b3a930e5b885fa0bb1fc70a33ecd4839',
+    # DRAFT 2026-12-14: Graded Rust cargo compiler.
+    '847eb788e80fd5ba806b4e73b1c09dd2bfdec338d3801f949b274d18bd4aa05a',
 })
 
 
@@ -228,7 +236,24 @@ def _lock_paths(profile):
         return ['requirements.lock']
     if profile['lock_format'] == 'npm-lock-v3':
         return ['package-lock.json', 'package.json']
+    if profile['lock_format'] == 'pnpm-lock-v9':
+        return ['pnpm-lock.yaml', 'package.json']
+    if profile['lock_format'] == 'go-sum-v1':
+        return ['go.mod', 'go.sum']
+    if profile['lock_format'] == 'cargo-lock-v3':
+        return ['Cargo.toml', 'Cargo.lock']
     raise ValueError('unsupported_dependency_lock_layout')
+
+
+def _lock_files_match(profile, locks):
+    """Whether frozen lock names satisfy the profile (Go may omit an empty go.sum)."""
+    if not isinstance(locks, dict):
+        return False
+    if profile['lock_format'] == 'go-sum-v1':
+        return set(locks) in ({'go.mod'}, {'go.mod', 'go.sum'})
+    if profile['lock_format'] == 'cargo-lock-v3':
+        return set(locks) == {'Cargo.toml', 'Cargo.lock'}
+    return set(locks) == set(_lock_paths(profile))
 
 
 def _locked_file(root, name):
@@ -278,7 +303,12 @@ def _validate_acceptance_files(files):
 def _languages(value, profile):
     if not isinstance(value, list) or not value or any(not isinstance(v, str) for v in value):
         raise ValueError('invalid_execution_languages')
-    if value != sorted(set(value)) or not set(value) <= ({'python'} if profile['runtime']['kind'] == 'python' else {'javascript', 'typescript'}):
+    kind = profile['runtime']['kind']
+    allowed = ({'python'} if kind == 'python'
+               else {'go'} if kind == 'go'
+               else {'rust'} if kind == 'rust'
+               else {'javascript', 'typescript'})
+    if value != sorted(set(value)) or not set(value) <= allowed:
         raise ValueError('invalid_execution_languages')
     return list(value)
 
@@ -308,11 +338,19 @@ def _command(command, profile, toolchain, *, graded=False):
             argv[0] = '/work/.venv/bin/python'
         else:
             raise ValueError('unsupported_profile_command')
+    elif profile['runtime']['kind'] == 'go':
+        if toolchain is not None or argv[0] != 'go':
+            raise ValueError('unsupported_profile_command')
+    elif profile['runtime']['kind'] == 'rust':
+        if toolchain is not None or argv[0] != 'cargo':
+            raise ValueError('unsupported_profile_command')
     elif toolchain is not None:
         raise ValueError('unsupported_profile_command')
     elif argv[0] not in {'node', 'npm', 'npx'} and not (
             graded and profile['profile_id'] == 'linux-node-test-v1'
-            and argv[0] in {'vitest', 'tsc'}):
+            and argv[0] in {'vitest', 'tsc', 'jest', 'tsx'}) and not (
+            profile['profile_id'] == 'linux-node-pnpm-test-v1'
+            and argv[0] in {'vitest', 'tsc', 'jest', 'tsx', 'pnpm'}):
         raise ValueError('unsupported_profile_command')
     if any(token.startswith(('/', '~')) or '..' in token.split('/') for token in argv[1:]):
         raise ValueError('verifier_external_source')
@@ -346,18 +384,25 @@ def graded_runtime_config(environment, *, command, timeout_s, toolchain=None):
         return config
     profile_id = config['profile_id']
     if profile_id not in {
-            'linux-python-pytest-v1', 'linux-python-pytest-git-v1', 'linux-node-test-v1'}:
+            'linux-python-pytest-v1', 'linux-python-pytest-git-v1',
+            'linux-node-test-v1', 'linux-node-pnpm-test-v1', 'linux-go-test-v1',
+            'linux-cargo-test-v1'}:
         raise ValueError('graded_plain_command_requires_pytest')
     from .graded_verifier_runtime import RuntimeRefusal, structured_test_argv
     try:
-        if profile_id == 'linux-node-test-v1' and config['argv'][0] == 'npm':
+        if profile_id in {'linux-node-test-v1', 'linux-node-pnpm-test-v1'} and (
+                config['argv'][0] == 'npm'
+                or config['argv'][:2] in (['pnpm', 'test'], ['pnpm', 'run'])):
             # package.json is projected only during preparation/execution. Its frozen
-            # script is expanded there; here admit only the closed npm test shapes.
+            # script is expanded there; here admit only the closed test shapes.
             argv = config['argv']
-            if (argv[:2] not in (['npm', 'test'], ['npm', 'run'])
-                    or (argv[:2] == ['npm', 'run'] and argv[2:3] != ['test'])):
+            manager = argv[0]
+            if manager == 'pnpm' and profile_id != 'linux-node-pnpm-test-v1':
                 raise RuntimeRefusal('unsupported_profile_command')
-            extra = argv[2:] if argv[:2] == ['npm', 'test'] else argv[3:]
+            if (argv[:2] not in ([manager, 'test'], [manager, 'run'])
+                    or (argv[:2] == [manager, 'run'] and argv[2:3] != ['test'])):
+                raise RuntimeRefusal('unsupported_profile_command')
+            extra = argv[2:] if argv[:2] == [manager, 'test'] else argv[3:]
             if extra[:1] == ['--']:
                 extra = extra[1:]
 
@@ -378,7 +423,12 @@ def graded_runtime_config(environment, *, command, timeout_s, toolchain=None):
                     raise RuntimeRefusal('unsupported_profile_command')
                 index += 1
         else:
-            report_path = ('/tmp/ormas-node-report.xml' if profile_id == 'linux-node-test-v1'
+            report_path = ('/tmp/ormas-cargo-report.json'
+                           if profile_id == 'linux-cargo-test-v1'
+                           else '/tmp/ormas-go-report.json'
+                           if profile_id == 'linux-go-test-v1'
+                           else '/tmp/ormas-node-report.xml'
+                           if profile_id in {'linux-node-test-v1', 'linux-node-pnpm-test-v1'}
                            else '/tmp/ormas-pytest-report.xml')
             argv, _ = structured_test_argv(config, None, report_path)
     except RuntimeRefusal as exc:
@@ -460,7 +510,7 @@ def execution_requirements(environment, config, *, languages, command_digest):
 def prepare_environment(selection, *, cwd, command, timeout_s, toolchain=None, graded=False, deadline=None):
     """Freeze a catalog profile and exact lock bytes; no installation or inference."""
     required = {'profile_id', 'lock_paths', 'languages'}
-    if not isinstance(selection, dict) or not required <= selection.keys() or selection.keys() - required - {'acceptance_paths', 'service', 'repository_access', 'graded_custody'}:
+    if not isinstance(selection, dict) or not required <= selection.keys() or selection.keys() - required - {'acceptance_paths', 'service', 'repository_access', 'graded_custody', 'catalog_digest'}:
         raise ValueError('invalid_execution_environment')
     if 'graded_custody' in selection:
         custody = selection['graded_custody']
@@ -468,7 +518,23 @@ def prepare_environment(selection, *, cwd, command, timeout_s, toolchain=None, g
             raise ValueError('invalid_execution_environment')
         if not graded or 'repository_access' not in selection:
             raise ValueError('graded_custody_scope_invalid')
-    catalog, profile = _profile(selection['profile_id'], graded=True) if graded else _profile(selection['profile_id'])
+    catalog_digest = selection.get('catalog_digest')
+    if 'catalog_digest' in selection:
+        if (not isinstance(catalog_digest, str)
+                or re.fullmatch(r'sha256:[0-9a-f]{64}', catalog_digest) is None):
+            raise ValueError('invalid_execution_environment')
+        catalog = load_support_catalog(catalog_digest, graded=graded)
+        if (digest(catalog) != catalog_digest
+                or (catalog.get('acceptance_level') == 'graded') != bool(graded)):
+            raise ValueError('unsupported_catalog_version')
+        compiler = _active_compiler(catalog)
+        if graded:
+            servable = _resolve_graded_compiler_source(compiler) is not None
+        else:
+            servable = hashlib.sha256(_runtime_source().encode('utf-8')).hexdigest() == compiler
+        if not servable:
+            raise ValueError('compiler_catalog_stale')
+    catalog, profile = _profile(selection['profile_id'], catalog_digest=catalog_digest, graded=graded)
     if 'repository_access' in selection:
         _private_repository_access(selection['repository_access'], catalog)
     if ('service' in selection) != (profile['profile_id'] == 'linux-node-browser-http-v1'):
@@ -479,7 +545,26 @@ def prepare_environment(selection, *, cwd, command, timeout_s, toolchain=None, g
     if selection['lock_paths'] != _lock_paths(profile):
         raise ValueError('unsupported_dependency_lock_layout')
     root = Path(cwd).resolve()
-    locks = {name: _locked_file(root, name) for name in _lock_paths(profile)}
+    locks = {}
+    for name in _lock_paths(profile):
+        try:
+            locks[name] = _locked_file(root, name)
+        except ValueError as exc:
+            if (profile['lock_format'] == 'go-sum-v1' and name == 'go.sum'
+                    and str(exc) == 'dependency_lock_unavailable'):
+                lock_path = root / name
+                if lock_path.exists() or lock_path.is_symlink():
+                    raise
+                try:
+                    spec, _ = dependency_spec(profile['profile_id'], {'go.mod': locks['go.mod']})
+                except RuntimeRefusal as parse_exc:
+                    if str(parse_exc) == 'missing_go_checksum':
+                        raise ValueError('dependency_lock_unavailable') from None
+                    raise ValueError(str(parse_exc)) from None
+                if spec:
+                    raise ValueError('dependency_lock_unavailable') from None
+                continue
+            raise
     environment = {'schema_version': 'outcomes.execution-environment.v1', 'catalog_digest': digest(catalog),
                    'profile': copy.deepcopy(profile),
                    'lock_files': {name: hashlib.sha256(raw).hexdigest() for name, raw in locks.items()},
@@ -517,14 +602,25 @@ def prepare_environment(selection, *, cwd, command, timeout_s, toolchain=None, g
         if kind == 'tsc-noemit':
             project = test_argv[5:]
             selected = project[1:2] if project[:1] in (['-p'], ['--project']) else []
+        elif kind == 'go-json':
+            selected = go_test_selectors(test_argv)
+        elif kind == 'cargo-json':
+            selected = cargo_test_selectors(test_argv)
         else:
             offset = {
-                'junit-file': 9, 'node-junit': 3, 'vitest-junit': 5, 'playwright-json': 5,
+                'junit-file': 9, 'node-junit': 3, 'vitest-junit': 5,
+                'jest-json': 5, 'playwright-json': 5,
             }[kind]
+            if kind == 'node-junit' and test_argv[1:3] == ['--import', 'tsx']:
+                offset = 5
             if profile['profile_id'] == 'linux-node-browser-http-v1':
                 offset += 1
             selected = [p.split('::')[0] for p in test_argv[offset:]]
         paths = selection.get('acceptance_paths', selected)
+        if kind == 'go-json' and 'acceptance_paths' not in selection:
+            paths = go_test_files(root, paths)
+        if kind == 'cargo-json' and 'acceptance_paths' not in selection:
+            paths = cargo_test_files(root, paths)
         if kind == 'tsc-noemit' and 'acceptance_paths' not in selection and not paths:
             # Whole-project TypeScript checks have no test selectors. Freeze the
             # guaranteed manifest rather than inventing a source-file selection.
@@ -546,7 +642,8 @@ def prepare_environment(selection, *, cwd, command, timeout_s, toolchain=None, g
                         names.add(child.relative_to(root).as_posix())
             else:
                 names.add(name)
-        if not names or len(names) > 1000 or not all(any(n == p or n.startswith(p.rstrip('/') + '/') for n in names) for p in selected):
+        coverage = paths if kind == 'go-json' else selected
+        if not names or len(names) > 1000 or not all(any(n == p or n.startswith(p.rstrip('/') + '/') for n in names) for p in coverage):
             raise ValueError('named_tests_must_be_frozen')
         environment['acceptance_files'] = _validate_acceptance_files({
             name: hashlib.sha256(_locked_file(root, name)).hexdigest()
@@ -953,7 +1050,7 @@ def validate_public_execution_packet(packet, *, allow_revoked_compiler=False):
         except RuntimeRefusal as exc:
             raise ValueError(str(exc)) from None
     locks = environment['lock_files']
-    if not isinstance(locks, dict) or set(locks) != set(_lock_paths(profile)) or any(not isinstance(v, str) or not re.fullmatch('[0-9a-f]{64}', v) for v in locks.values()):
+    if not _lock_files_match(profile, locks) or any(not isinstance(v, str) or not re.fullmatch('[0-9a-f]{64}', v) for v in locks.values()):
         raise ValueError('invalid_dependency_locks')
     files = _validate_acceptance_files(environment['acceptance_files'])
     vp, req, policy = packet.get('verifier_profile'), packet.get('execution_requirements'), packet.get('execution_policy')
