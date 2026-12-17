@@ -114,8 +114,8 @@ come from the register response and are authoritative.
 
 **Is there a chain emission?**
 Yes. The client is charged the firm price or the settled limit price in USD; for you, each accepted
-delivery freezes an emission target of that settled USD times the published rate (2× since
-2026-10-05T15:00Z, `earned-bid-2x-v1`), and validators convert targets into SN76 weights each epoch
+delivery freezes an emission target of that settled USD times the published rate (1× from 2026-12-18T12:00Z under `earned-bid-1x-v2`; previously 2× from
+2026-10-05T15:00Z under `earned-bid-2x-v1`), and validators convert targets into SN76 weights each epoch
 with carry-forward of any shortfall. Treasury top-ups remain planned. See [Economics](economics.md)
 and [`MINER_TERMS.md`](../MINER_TERMS.md).
 

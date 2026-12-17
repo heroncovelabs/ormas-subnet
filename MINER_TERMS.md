@@ -37,7 +37,7 @@ the chain.** The alpha you actually receive for a given target varies with those
 forward and is published in the validators' per-epoch artifacts.
 
 **Rate version.** Targets are set by a published rate version. From **2026-10-05T15:00Z** (policy
-`earned-bid-2x-v1`) each accepted Outcome's emission target is **2× its settled USD** at the reference
+`earned-bid-2x-v1`) each accepted Outcome's emission target was **2× its settled USD**; effective **2026-12-18T12:00Z** (`earned-bid-1x-v2`), each accepted Outcome's emission target is **1× its settled USD** at the reference
 price; targets frozen under the earlier `earned-bid-1x-v1` keep their 1× value. The rate applies to
 every miner, including operator-run miners. Any later rate is a new version with its own effective
 time, applied to Outcomes settled after it; nothing is recomputed retroactively. Demand under your own

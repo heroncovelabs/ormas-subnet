@@ -36,7 +36,7 @@ The live gateway collects firm and limit offers in a window and defaults to `low
 
 The validator and gateway implement the target → weight → carry-forward rule below
 (requirements: SN76 compensation model v1, 2026-09-13). Since 2026-10-05T15:00Z the target is
-settled USD × 2 under rate version `earned-bid-2x-v1` ([`MINER_TERMS.md`](../MINER_TERMS.md) §3);
+settled USD × 1 under rate version `earned-bid-1x-v2` effective 2026-12-18T12:00Z (previously × 2 under `earned-bid-2x-v1`; [`MINER_TERMS.md`](../MINER_TERMS.md) §3);
 targets frozen earlier keep their 1× value. The treasury top-up and payout schedule are still
 planned. Where a number is an owner or CPA decision it is marked **OPEN** and has not been chosen. Nothing here is an offer,
 forecast, or promise of return. Authority order: [`DECISIONS.md`](DECISIONS.md) → [`CONTRACT.md`](CONTRACT.md) → this page.
