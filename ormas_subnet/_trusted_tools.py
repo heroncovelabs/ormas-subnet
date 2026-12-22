@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+import sys
 from pathlib import Path
 
 
@@ -17,6 +18,10 @@ class TrustedExecutableUnavailable(RuntimeError):
 # the service account can modify it.
 _SYSTEM_EXECUTABLE_DIRS = (Path("/usr/bin"), Path("/bin"), Path("/usr/local/bin"))
 _TOOL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+_CAP_SYS_ADMIN = 1 << 21
+# Linux rootless user namespaces show unmapped host root as overflow UID 65534.
+# Arbos's read-only /usr 9p mount has that ownership.
+_UNMAPPED_HOST_ROOT_UID = 65534
 
 
 def _lineage(path: Path):
@@ -24,6 +29,8 @@ def _lineage(path: Path):
     while True:
         yield current
         if current.parent == current:
+            return
+        if _is_read_only_mount_boundary(current):
             return
         current = current.parent
 
@@ -51,6 +58,66 @@ def _service_can_replace(path: Path) -> bool:
         return os.access(path, os.W_OK, effective_ids=True)
     except (NotImplementedError, TypeError):
         return os.access(path, os.W_OK)
+
+
+def _service_can_manage_mounts() -> bool:
+    """Return whether Linux capabilities permit mount changes, failing closed."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        with open("/proc/self/status", encoding="ascii") as status:
+            cap_eff = [line for line in status if line.startswith("CapEff:")]
+        if len(cap_eff) != 1:
+            return True
+        fields = cap_eff[0].split()
+        if len(fields) != 2 or re.fullmatch(r"[0-9A-Fa-f]+", fields[1]) is None:
+            return True
+        return bool(int(fields[1], 16) & _CAP_SYS_ADMIN)
+    except (OSError, UnicodeError, ValueError):
+        return True
+
+
+def _is_read_only_mount_boundary(path: Path) -> bool:
+    """Return whether an unprivileged service can stop the lineage walk at ``/usr``.
+
+    The caller still checks ``/usr`` and every descendant. Scoping the stop
+    strictly to ``/usr`` ensures no enclosing directory above the active
+    mountpoint can be renamed by the service account.
+    """
+    if os.geteuid() == 0 or path != Path("/usr"):
+        return False
+    if not hasattr(os, "statvfs") or not hasattr(os, "ST_RDONLY"):
+        return False
+    try:
+        lstat_info = path.lstat()
+        if stat.S_ISLNK(lstat_info.st_mode) or not stat.S_ISDIR(lstat_info.st_mode):
+            return False
+        resolved = path.resolve(strict=True)
+        if resolved != path:
+            return False
+        st = resolved.stat()
+        if (
+            not stat.S_ISDIR(st.st_mode)
+            or (
+                st.st_uid != 0
+                and not (
+                    sys.platform.startswith("linux")
+                    and st.st_uid == _UNMAPPED_HOST_ROOT_UID
+                )
+            )
+            or (st.st_mode & 0o022) != 0
+            or _service_can_replace(resolved)
+        ):
+            return False
+        parent_st = resolved.parent.stat()
+        if st.st_dev == parent_st.st_dev or not os.path.ismount(resolved):
+            return False
+        vfs = os.statvfs(resolved)
+        if not bool(vfs.f_flag & os.ST_RDONLY):
+            return False
+        return not _service_can_manage_mounts()
+    except OSError:
+        return False
 
 
 def trusted_executable(name: str) -> Path:

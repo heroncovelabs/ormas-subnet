@@ -9,6 +9,7 @@ import sys
 import time
 import json
 import hashlib
+import io
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -341,6 +342,285 @@ def test_service_writable_tool_or_parent_is_rejected(
 
     with pytest.raises(tools.TrustedExecutableUnavailable):
         tools.trusted_executable("git")
+
+
+def _stub_rootless_container(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    euid: int = 1000,
+    usr_is_mount: bool = True,
+    usr_read_only: bool = True,
+    writable_bin: bool = False,
+    mount_uid: int = 0,
+    mount_mode: int = 0o755,
+    mount_dev: int = 2,
+    can_manage_mounts: bool = False,
+    usr_symlink: bool = False,
+    metadata_failure: str | None = None,
+    platform: str = "linux",
+) -> None:
+    """Model Arbos's read-only /usr mount inside a service-owned tmpfs root."""
+    executable = Path("/usr/bin/git")
+    infos = {
+        executable: SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o755, st_uid=mount_uid, st_gid=0, st_dev=2,
+        ),
+        Path("/usr/bin"): SimpleNamespace(
+            st_mode=stat.S_IFDIR | (0o777 if writable_bin else 0o755),
+            st_uid=mount_uid,
+            st_gid=0,
+            st_dev=2,
+        ),
+        Path("/usr"): SimpleNamespace(
+            st_mode=stat.S_IFDIR | mount_mode,
+            st_uid=mount_uid,
+            st_gid=0,
+            st_dev=mount_dev,
+        ),
+        Path("/"): SimpleNamespace(
+            st_mode=stat.S_IFDIR | 0o755, st_uid=1000, st_gid=1000, st_dev=1,
+        ),
+    }
+    lstat_infos = dict(infos)
+    if usr_symlink:
+        lstat_infos[Path("/usr")] = SimpleNamespace(
+            st_mode=stat.S_IFLNK | 0o777, st_uid=0, st_gid=0, st_dev=mount_dev,
+        )
+
+    real_stat = Path.stat
+    real_lstat = Path.lstat
+    real_resolve = Path.resolve
+
+    def fake_stat(path: Path, *args, **kwargs):
+        if metadata_failure == "stat" and path == Path("/usr"):
+            raise OSError("injected stat failure")
+        if path in infos:
+            return infos[path]
+        return real_stat(path, *args, **kwargs)
+
+    def fake_lstat(path: Path, *args, **kwargs):
+        if metadata_failure == "lstat" and path == Path("/usr"):
+            raise OSError("injected lstat failure")
+        if path in lstat_infos:
+            return lstat_infos[path]
+        return real_lstat(path, *args, **kwargs)
+
+    def fake_resolve(path: Path, strict: bool = False):
+        if path in infos:
+            return path
+        return real_resolve(path, strict=strict)
+
+    def fake_access(path: Path, mode: int, **kwargs) -> bool:
+        if mode == os.X_OK:
+            return path == executable
+        if mode == os.W_OK:
+            # Root can write the tmpfs root; the read-only mount stays non-writable.
+            return euid == 0 and path == Path("/")
+        return False
+
+    def fake_statvfs(path: Path):
+        if metadata_failure == "statvfs" and path == Path("/usr"):
+            raise OSError("injected statvfs failure")
+        return SimpleNamespace(
+            f_flag=read_only_flag if path == Path("/usr") and usr_read_only else 0,
+        )
+
+    read_only_flag = getattr(os, "ST_RDONLY", 1)
+    monkeypatch.setattr(tools, "_SYSTEM_EXECUTABLE_DIRS", (Path("/usr/bin"),))
+    monkeypatch.setattr(tools.sys, "platform", platform)
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+    monkeypatch.setattr(tools.os, "geteuid", lambda: euid, raising=False)
+    monkeypatch.setattr(tools.os, "getegid", lambda: 0 if euid == 0 else 1000, raising=False)
+    monkeypatch.setattr(tools.os, "getgroups", lambda: (), raising=False)
+    monkeypatch.setattr(tools.os, "access", fake_access)
+    monkeypatch.setattr(
+        tools.os.path,
+        "ismount",
+        lambda path: path == Path("/") or (usr_is_mount and path == Path("/usr")),
+    )
+    monkeypatch.setattr(tools.os, "ST_RDONLY", read_only_flag, raising=False)
+    monkeypatch.setattr(tools.os, "statvfs", fake_statvfs, raising=False)
+    monkeypatch.setattr(
+        tools,
+        "_service_can_manage_mounts",
+        lambda: can_manage_mounts,
+        raising=False,
+    )
+
+
+def test_trusted_executable_accepts_rootless_read_only_system_mount(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_rootless_container(monkeypatch)
+
+    assert tools.trusted_executable("git") == Path("/usr/bin/git")
+
+
+def test_trusted_executable_accepts_arbos_unmapped_host_root_9p_mount(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Arbos's rootless Linux 9p mount maps host root to UID 65534."""
+    _stub_rootless_container(monkeypatch, mount_uid=65534)
+
+    assert tools.trusted_executable("git") == Path("/usr/bin/git")
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({"usr_read_only": False}, id="writable-mount"),
+        pytest.param({"usr_is_mount": False}, id="not-a-mount"),
+        pytest.param({"mount_dev": 1}, id="same-device-mount"),
+        pytest.param({"euid": 0}, id="root"),
+        pytest.param({"writable_bin": True}, id="writable-bin"),
+        pytest.param({"mount_uid": 1001}, id="arbitrary-non-root-mount-owner"),
+        pytest.param(
+            {"mount_uid": 65534, "euid": 65534},
+            id="service-owns-unmapped-host-root-uid",
+        ),
+        pytest.param(
+            {"mount_uid": 65534, "platform": "darwin"},
+            id="unmapped-host-root-uid-off-linux",
+        ),
+        pytest.param({"mount_mode": 0o775}, id="group-writable-mount"),
+        pytest.param({"mount_mode": 0o777}, id="world-writable-mount"),
+        pytest.param({"can_manage_mounts": True}, id="cap-sys-admin"),
+        pytest.param({"usr_symlink": True}, id="symlink-mount"),
+        pytest.param({"metadata_failure": "lstat"}, id="lstat-failure"),
+        pytest.param({"metadata_failure": "stat"}, id="stat-failure"),
+        pytest.param({"metadata_failure": "statvfs"}, id="statvfs-failure"),
+    ],
+)
+def test_trusted_executable_read_only_mount_exception_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, object],
+) -> None:
+    _stub_rootless_container(monkeypatch, **overrides)
+
+    with pytest.raises(tools.TrustedExecutableUnavailable):
+        tools.trusted_executable("git")
+
+
+def test_trusted_executable_rejects_nested_read_only_mount_under_writable_ancestor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A nested RO mount (/usr/local) must not bypass checks on a writable /usr."""
+    _stub_rootless_container(monkeypatch, usr_is_mount=False, usr_read_only=False)
+    monkeypatch.setattr(tools, "_SYSTEM_EXECUTABLE_DIRS", (Path("/usr/local/bin"),))
+    read_only_flag = 1
+    orig_stat = Path.stat
+    orig_lstat = Path.lstat
+    orig_resolve = Path.resolve
+    orig_access = tools.os.access
+
+    nested_paths = {
+        Path("/usr/local"): os.stat_result((stat.S_IFDIR | 0o755, 40, 3, 2, 0, 0, 0, 0, 0, 0)),
+        Path("/usr/local/bin"): os.stat_result((stat.S_IFDIR | 0o755, 41, 3, 2, 0, 0, 0, 0, 0, 0)),
+        Path("/usr/local/bin/git"): os.stat_result((stat.S_IFREG | 0o755, 42, 3, 1, 0, 0, 128, 0, 0, 0)),
+    }
+    writable_usr = os.stat_result((stat.S_IFDIR | 0o755, 2, 1, 2, 1000, 1000, 0, 0, 0, 0))
+
+    def fake_stat(path: Path, *args, **kwargs):
+        if path == Path("/usr"):
+            return writable_usr
+        if path == Path("/usr/bin/git"):
+            raise FileNotFoundError(path)
+        if path in nested_paths:
+            return nested_paths[path]
+        return orig_stat(path, *args, **kwargs)
+
+    def fake_lstat(path: Path, *args, **kwargs):
+        if path == Path("/usr"):
+            return writable_usr
+        if path == Path("/usr/bin/git"):
+            raise FileNotFoundError(path)
+        if path in nested_paths:
+            return nested_paths[path]
+        return orig_lstat(path, *args, **kwargs)
+
+    def fake_resolve(path: Path, strict: bool = False):
+        if path in nested_paths or path == Path("/usr"):
+            return path
+        if path == Path("/usr/bin/git"):
+            raise FileNotFoundError(path)
+        return orig_resolve(path, strict=strict)
+
+    def fake_access(path, mode, **kwargs):
+        p = Path(path)
+        if p == Path("/usr"):
+            return True
+        if p in nested_paths:
+            return mode == os.X_OK and p == Path("/usr/local/bin/git")
+        return orig_access(path, mode, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+    monkeypatch.setattr(tools.os, "access", fake_access)
+    monkeypatch.setattr(
+        tools.os.path,
+        "ismount",
+        lambda path: path in (Path("/"), Path("/usr/local")),
+    )
+    monkeypatch.setattr(
+        tools.os,
+        "statvfs",
+        lambda path: SimpleNamespace(f_flag=read_only_flag if path == Path("/usr/local") else 0),
+        raising=False,
+    )
+
+    with pytest.raises(tools.TrustedExecutableUnavailable):
+        tools.trusted_executable("git")
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        pytest.param("CapEff:\t0000000000000000\n", False, id="no-cap-sys-admin"),
+        pytest.param(f"CapEff:\t{1 << 21:016x}\n", True, id="cap-sys-admin"),
+        pytest.param("CapEff:\tnot-hex\n", True, id="malformed"),
+        pytest.param("Name:\tmissing-cap-eff\n", True, id="missing-cap-eff"),
+    ],
+)
+def test_linux_mount_management_capability_reads_cap_eff(
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+    expected: bool,
+) -> None:
+    monkeypatch.setattr(tools.sys, "platform", "linux")
+
+    def fake_open(path: str, encoding: str):
+        assert (path, encoding) == ("/proc/self/status", "ascii")
+        return io.StringIO(status)
+
+    monkeypatch.setattr(tools, "open", fake_open, raising=False)
+    assert tools._service_can_manage_mounts() is expected
+
+
+def test_linux_mount_management_capability_fails_closed_when_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tools.sys, "platform", "linux")
+
+    def unreadable(path: str, encoding: str):
+        raise OSError("injected /proc failure")
+
+    monkeypatch.setattr(tools, "open", unreadable, raising=False)
+    assert tools._service_can_manage_mounts() is True
+
+
+def test_mount_management_capability_is_not_required_off_linux(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tools.sys, "platform", "darwin")
+
+    def unexpected_open(path: str, encoding: str):
+        raise AssertionError("non-Linux must not read /proc/self/status")
+
+    monkeypatch.setattr(tools, "open", unexpected_open, raising=False)
+    assert tools._service_can_manage_mounts() is False
 
 
 @_needs_hardened_runtime
