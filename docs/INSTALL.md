@@ -1,22 +1,23 @@
 # Install and connect a miner
 
-Protected Graded Early Access is operator-only. Outside miners should use the
-Standard onboarding below and treat [the Protected engineering reference](PROTECTED.md)
-as deferred until the outside-miner opening.
+External private-repo (`service_level: "protected"`) Nitro cohort onboarding is
+open by cohort admission and AWS Nitro PCR qualification. For public-repo Graded
+mining, use the onboarding below; for private-repo Nitro onboarding, confirm
+cohort admission via `ops@ormas.ai` and follow [the private-repo Nitro guide](PROTECTED.md).
 
 No token yet? Run the [local quickstart](QUICKSTART_LOCAL.md) first — the whole loop runs offline, with no token and no gateway.
 
 Get the package installed, get a token, run the skeleton with the reference solver, then plug in your own `solve`. What "miner" means here is defined in [`docs/DECISIONS.md`](DECISIONS.md); the commercial and acceptance terms are in [`docs/CONTRACT.md`](CONTRACT.md) (validator acceptance per [`docs/DECISIONS.md`](DECISIONS.md) §6 — the reference validator ships in this package; see [`README.md`](../README.md) "Release gaps" for release status); the wire contract is [`docs/protocol.md`](protocol.md); the code below comes from [`ormas_subnet/skeleton.py`](../ormas_subnet/skeleton.py) and [`ormas_subnet/reference_solver.py`](../ormas_subnet/reference_solver.py).
 
 SDK `v0.0.5` is the minimum release for current Standard Verified and Standard
-Graded onboarding. Standard Verified and public repo Standard Graded are
+Graded onboarding. Standard Verified and public-repository Standard Graded are
 available to qualified external miners admitted by Ormas. Protected Graded is
 invite-only Early Access on operator-managed AWS Nitro infrastructure.
 
 Read [Public tasks](PUBLIC_TASKS.md) for the scoped opening and standing cohort
 terms. Bounded-packet (public-profile) jobs publish through the gateway, which
-holds the saved GitHub write access. Public repo jobs clone anonymously;
-private repo jobs use a per-job read credential for both miners and
+holds the saved GitHub write access. Public-repository jobs clone anonymously;
+private-repository jobs use a per-job read credential for both miners and
 validators on the Verified path. All required task cells and exact environment
 qualifications must match, and every miner—including the operator—requires
 acceptance under the frozen policy. V1 separates miner and validator operators;
@@ -37,24 +38,10 @@ below.
   `/bin` or `/usr/local/bin`.
   The resolved program must be a regular executable whose file and parent path the
   service account cannot modify. Unsupported layouts and a root service account fail
-  closed. Bounded-packet jobs publish through the gateway: public repo jobs
-  clone anonymously; private repo jobs use a per-job read credential for both
+  closed. Bounded-packet jobs publish through the gateway: public-repository jobs
+  clone anonymously; private-repository jobs use a per-job read credential for both
   miners and validators. A legacy unbound claim carries `repo_credential`; the bind
   fallback uses access you already hold.
-- A short temporary directory. The verifier and the Git read helper create Unix
-  domain sockets under `TMPDIR`, and a Unix socket path is capped at 108 bytes.
-  macOS sets `TMPDIR` to a long per-user path under `/var/folders/`, and a deeply
-  nested `TMPDIR` on any host can exceed the cap. The SDK then refuses the job
-  (`runtime_unavailable` or `AF_UNIX path too long`) instead of running it. On
-  macOS, or whenever your temporary path is long, set a short one in the shell
-  that runs the miner:
-
-  ```bash
-  export TMPDIR=/tmp
-  ```
-
-  If you set `ORMAS_VERIFIER_SCRATCH_DIR`, keep it short as well: it becomes the
-  verifier's `TMPDIR`.
 - A runner key (starts `ormr_`). Mint it yourself: sign in at [ormas.ai](https://ormas.ai), open **Miner → Runner keys**, and create a key. It is shown once; save it with `ormas-miner login`. A new key is **register-only** (daily claim cap 0): it can register your miner and hotkey and submit qualification evidence against `https://api.ormas.ai`, but ordinary job claims return 429 while the cap is zero. A qualification job reserved for your approved miner slot is exempt from the cap and still requires your own price (see [`CONTRACT.md`](CONTRACT.md)). Keys do not expire; revoke a key to stop it. To change the key on an existing miner, write to ops@ormas.ai. A project id and base commit are needed only for the bind fallback.
 
 ## Install (recommended)
@@ -210,20 +197,18 @@ SDK and completing the flow above therefore precede operator confirmation of
 Graded readiness.
 
 Once the exact tenant is admitted and the qualification is current, the miner can
-offer on in-scope public repo Standard Graded work. Private repo
-Standard Graded requires separate operator authorization. Protected Graded Early
-Access remains operator-only; outside miners should wait for its announced
-opening before renting hardware.
+offer on in-scope public-repository Graded work. Private-repository Graded
+(`service_level: "protected"`) requires separate cohort admission, an AWS Nitro
+Enclave host (`v0.0.19.4+`), and PCR qualification; confirm cohort admission via
+`ops@ormas.ai` before renting Nitro hardware (see [PROTECTED.md](PROTECTED.md)).
 
 ## Run
 
 Run the reference loop with your solve command and your positive price in USD.
 Third-party miners must name a price, including for a reserved qualification job;
 the gateway does not derive one. Replace `<your-price>` below with your own price.
-Without `--offer-window`, `--ask-usd` makes legacy firm claims; with it, the
-miner bids that price as a firm offer in each offer window (see
-[Offer-window bidding versus legacy claims](#offer-window-bidding-versus-legacy-claims)).
-Keep the same cells: `run` registers again before polling.
+`--offer-window` uses that price for firm offers. Keep the same cells: `run`
+registers again before polling.
 
 ```bash
 ormas-miner run --runner-id <assigned-id> --miner-id your-miner-name \
@@ -270,8 +255,8 @@ The example below reads the gateway URL from `ORMAS_API_URL` — the same patter
 ## Legacy route: the credential arrives with the claim
 
 This section covers legacy jobs. Bounded-packet (public-profile) jobs follow
-[Public tasks](PUBLIC_TASKS.md): public repo jobs clone anonymously;
-private repo jobs use per-job read credentials, and both publish through
+[Public tasks](PUBLIC_TASKS.md): public-repository jobs clone anonymously;
+private-repository jobs use per-job read credentials, and both publish through
 the gateway.
 For a legacy unbound job, register and poll; the claimed draft names the
 repository and gives the skeleton its key:
@@ -412,34 +397,6 @@ returns 404 without `error.type`, and the skeleton falls back to `ask_usd`. A `p
 receipt on `api.ormas.ai` today reflects one operator-run validator. See
 [Protocol](protocol.md) for fields and settlement errors.
 
-### Offer-window bidding versus legacy claims
-
-The skeleton has three claim modes. Offer-window bidding is the current flow; the
-other two are kept for older gateways and existing setups.
-
-- **Offer window** (`--offer-window`, or `MinerConfig.offer_window=True`; off by
-  default). The miner lists the queue and posts a bid for each job it wants:
-  `offer_fn(entry)` supplies firm or limit terms, or, without a hook, a positive
-  `ask_usd` becomes a static firm bid. A miner with neither is refused. The
-  gateway returns a `bid_id` and `window_closes_at`, and the skeleton saves each bid
-  and its terms in the recovery state under `workdir_root`. Bids are not leases. The
-  gateway ranks them and awards the job after eligible miners answer, at the
-  acknowledgement deadline, or when the window closes. The miner picks up its award
-  with an empty-offer claim, `claim_task(runner_id, offers=[])`, and the lease
-  carries the awarded terms. Do not set your own bidding deadlines; use the returned
-  `window_closes_at` and the gateway's bid statuses. A miner with saved bids refuses
-  the queue-404 fallback so it cannot lose track of its own award.
-- **Per-job offers without a window** (`offer_fn` set, `offer_window` off). The
-  miner lists the queue and sends its offers in the claim:
-  `claim_task(runner_id, offers=[...])`.
-- **Legacy firm claim** (`claim_task(runner_id, ask_usd=...)`). With no `offer_fn`
-  and no `--offer-window`, every poll sends a claim carrying the one standing firm
-  price from `--ask-usd`/`MinerConfig.ask_usd`, and the gateway answers with a lease
-  or nothing. The miner never sees the queue, there is no bid to track, and the job
-  settles at exactly that firm price. The other two modes also fall back to this
-  claim when the queue returns 404 without `error.type` (a gateway without the
-  queue route).
-
 Four fields a newcomer cannot guess:
 
 - **`cells`** — the capabilities your miner serves, as **task-type cells**. Doctor
@@ -547,7 +504,7 @@ Record your chain hotkey↔miner mapping on the gateway once, after onboarding. 
 ```bash
 ormas-miner register-hotkey \
   --runner-id runr_0123456789ab --hotkey-ss58 <your-ss58> \
-  --sign-command 'my-signer --hotkey my-hotkey'
+  --sign-command 'my-signer --hotkey alice'
 ```
 
 The equivalent source-checkout command is `python neurons/miner.py register-hotkey`

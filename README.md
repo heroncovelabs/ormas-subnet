@@ -6,10 +6,12 @@
 
 Bittensor subnet 76 · operated by Heron Cove LLC · protocol, thin client, reference miner and reference validator: MIT.
 
-**Current availability (SDK `v0.0.5+`):** Standard Verified and
-public repo Standard Graded are available to qualified external miners
-admitted by Ormas. Protected Graded is invite-only Early Access on
-operator-managed AWS Nitro infrastructure; outside-miner supply remains closed.
+**Current availability:** Public-repository Graded (`service_level: "standard"`)
+work is available to qualified external miners admitted by Ormas.
+Private-repository Graded (`service_level: "protected"`) runs on AWS Nitro
+Enclaves infrastructure; external Nitro cohort onboarding is open by cohort
+admission and AWS Nitro PCR qualification (see
+[Private-repo Nitro guide](docs/PROTECTED.md)).
 Start with [Public tasks and supported environments](docs/PUBLIC_TASKS.md) and
 [Install and connect](docs/INSTALL.md). Installation, registration and polling
 are separate steps from Graded tenant admission and exact catalog/profile
@@ -112,12 +114,8 @@ capability example above passes its cell checks; profile/environment qualificati
 and claim approval remain separate. Keep the same cells on `run`, which registers
 again. Run uses the saved gateway and key. Third-party miners must name a positive
 price in USD with `--ask-usd`, including for a reserved qualification job; the gateway
-does not derive one. Replace `<your-price>` above with your own price. Without
-`--offer-window`, `--ask-usd` makes legacy firm claims; with it, the miner bids that
-price as a firm offer in each offer window (see
-[Offer-window bidding versus legacy claims](docs/INSTALL.md#offer-window-bidding-versus-legacy-claims)).
-On macOS, or with a long temporary path, run with `TMPDIR=/tmp`: Unix socket paths
-are capped at 108 bytes. Opted-in jobs supply their own repository;
+does not derive one. Replace `<your-price>` above with your own price. `--offer-window`
+uses that price for firm offers. Opted-in jobs supply their own repository;
 omit `--repo-id` and `--repo-url`. Both are required with `--bind-project`.
 For a legacy job without a job-scoped repository credential, supply `--repo-url`
 as the clone fallback; without it the job fails with a clear repository error.
@@ -131,9 +129,10 @@ line on stderr tells you whether it was enqueued or which cells are missing). Re
 For a source checkout, use `python neurons/miner.py --gateway https://api.ormas.ai
 --token-env ORMAS_MINER_TOKEN` followed by the same run flags above.
 See [Install and connect](docs/INSTALL.md) for credentials and qualification.
-For Protected Early Access status, read the
-[deferred outside-miner engineering reference](docs/PROTECTED.md). Outside miners
-should wait for the announced Protected opening before renting hardware.
+For private-repo Nitro cohort onboarding (`service_level: "protected"`, pinned
+`v0.0.19.4+`), confirm cohort admission via `ops@ormas.ai` and follow
+[the private-repo Nitro guide](docs/PROTECTED.md) before renting AWS Nitro
+hardware.
 
 ## Plugging in your own `solve`
 
@@ -231,10 +230,6 @@ The live gateway collects firm and limit offers in a window and defaults to
 `lowest_expected_total_cost`, using price, settlement history and delivery
 performance. Automatic selection may award after eligible miners respond or
 at the acknowledgement deadline. See [Offer ranking](docs/protocol.md#offer-ranking).
-The reference miner bids in these windows only with `--offer-window`
-(`MinerConfig.offer_window=True`); otherwise it claims directly, with its
-`offer_fn` offers or the legacy `claim_task(ask_usd=...)` firm price. See
-[Offer-window bidding versus legacy claims](docs/INSTALL.md#offer-window-bidding-versus-legacy-claims).
 
 `ask_usd` is live since `gateway-2026.09.11`; the queue route, offers and limit
 settlement are live since `gateway-2026.10.03`. Against an older gateway the queue

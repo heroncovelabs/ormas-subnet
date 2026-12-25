@@ -47,9 +47,10 @@ egress or retention. These are implementation gaps against §§6–7.
 Chain weights (§8) are live. Accepted delivery freezes an emission target and
 validators convert frozen targets into SN76 weights under the published policy;
 see [the miner contract](CONTRACT.md#how-you-are-scored). SDK `v0.0.5+` supports
-Standard Verified and public-repository Standard Graded for qualified external
-miners admitted by Ormas. Protected Graded is invite-only Early Access on
-operator-managed AWS Nitro infrastructure, with outside-miner supply deferred.
+public-repository Graded for qualified external miners admitted by Ormas.
+Private-repository Graded (`service_level: "protected"`) runs on AWS Nitro
+Enclaves infrastructure with operator-run hosts and an open external Nitro
+cohort admitted by cohort approval and PCR qualification.
 
 ## Cohort terms and remaining design choices
 

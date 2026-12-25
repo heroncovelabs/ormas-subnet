@@ -1,11 +1,10 @@
 # Private-repo Graded outside-miner engineering reference
 
-> **Deferred outside-miner reference.** Private-repo Graded (wire
-> `service_level: "protected"`) runs in invite-only Early Access on
-> operator-managed AWS Nitro Enclaves infrastructure. Miner supply is
-> operator-only during Early Access. External private-repo miner onboarding
-> requires explicit cohort admission and AWS Nitro PCR qualification. Outside
-> miners should wait for cohort admission and its release guide before renting
+> **Open external Nitro cohort.** Private-repo Graded (wire
+> `service_level: "protected"`) runs on AWS Nitro Enclaves infrastructure.
+> External private-repo Nitro cohort onboarding is open by explicit cohort
+> admission and AWS Nitro PCR qualification (`v0.0.19.4+`). Confirm cohort
+> admission via `ops@ormas.ai` and review the pinned release guide before renting
 > AWS Nitro hardware.
 
 ## Current availability

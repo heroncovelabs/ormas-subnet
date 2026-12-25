@@ -1013,12 +1013,13 @@ commit → `"no_delivery"`/`publish_failed`; any other `verification_state` →
 `"no_delivery"` with a failure class derived from the state (or your own
 `capture.failure_class`, if it's a recognized value for that state).
 
-#### Protected settlement guard (live in invite-only Early Access)
+#### Private-repo settlement guard (`service_level=protected`)
 
-Protected Graded Early Access runs on operator-managed AWS Nitro infrastructure
-with operator-only miner supply. The [outside-miner engineering reference](PROTECTED.md)
-is deferred until a future opening. Enqueue requires a private GitHub repository
-for `service_level=protected`.
+Private-repository Graded (`service_level=protected`) runs on AWS Nitro
+Enclaves infrastructure with operator-run hosts and an open external Nitro
+cohort admitted via slot approval and AWS Nitro PCR qualification. See
+[the private-repo Nitro guide](PROTECTED.md). Enqueue requires a private GitHub
+repository for `service_level=protected`.
 A public GitHub repository receives HTTP 400 `invalid_request_error` with the fixed
 message `protected_requires_private_repository`, before a job is created.
 Protected names the service level; private names GitHub repository visibility.
