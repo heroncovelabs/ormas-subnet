@@ -1,6 +1,6 @@
 {
   "schema_version": "outcomes.support-catalog.v1",
-  "revision": "draft-2026-12-14-847eb788-NOT-SERVED",
+  "revision": "draft-2026-12-14-324c8f8c-NOT-SERVED",
   "repository_visibility": [
     "public",
     "private"
@@ -363,6 +363,6 @@
       }
     }
   ],
-  "verifier_compiler_sha256": "847eb788e80fd5ba806b4e73b1c09dd2bfdec338d3801f949b274d18bd4aa05a",
+  "verifier_compiler_sha256": "324c8f8c5601c8d517ea343ce18360cde291a3b080fc1a0ed34c2304cbcb62d8",
   "acceptance_level": "graded"
 }

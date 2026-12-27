@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.0.8 — 2026-12-27
+
+- Added Go `proxy.golang.org` 302 redirect allowlist (`storage.googleapis.com` /
+  `proxy-golang-org-prod`) to the OCI verifier runtime so `linux-go-test-v1`
+  dependency fetches succeed cleanly under strict egress filtering. Updated the
+  active Graded support catalog to `sha256:7148cdbb84e01d5f9d347669580cb68d898506d7ee4ef4c217e9929d2fe8057f`
+  (compiler `324c8f8c47a7484f...`) and standard catalog to `sha256:3e3a0e2075caf5f7d5def38596a3c3b8451b0ae2e53bc2d96d3b7052ea24be4e`.
+- Archived the `2026-12-14.1` Graded catalog (`sha256:898d33279fc72c37ef1533d91e048405234aa40243fcf445a6bd4b57085f53f4`),
+  standard catalog (`sha256:d6a6c3461e9f...`), and Graded verifier runtime
+  (`847eb788e80fd5ba`) so existing qualifications and in-flight jobs continue
+  uninterrupted.
+- Upgrade: drain running leases and awards, run
+  `pip install --upgrade git+https://github.com/heroncovelabs/ormas-subnet@v0.0.8`
+  (or re-run `curl -fsSL https://ormas.ai/install.sh | bash`), restart the
+  runner, and verify with `ormas-miner doctor`.
+
 ## 0.0.7 — 2026-12-06
 
 - Isolated Node.js Graded candidate helper scripts into a dedicated read-only

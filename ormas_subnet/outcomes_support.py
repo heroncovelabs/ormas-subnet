@@ -93,13 +93,24 @@ _ACTIVE_VERIFIER_COMPILERS = frozenset({
     '5ab81d70cf2ee7b4410208a90174817d34553e45cbf6dacf3a1590a5e22e2596',
     # 2026-12-14.1: served Node/TS pnpm lock v9, Go modules, Rust cargo and 128 MiB source caps.
     '11affe15327aad82f5f3df2aea9466d8b3a930e5b885fa0bb1fc70a33ecd4839',
-    # DRAFT 2026-12-14: Graded Rust cargo compiler.
+    # DRAFT 2026-12-14: Graded Rust cargo compiler (archived for frozen 898d3327 packets).
     '847eb788e80fd5ba806b4e73b1c09dd2bfdec338d3801f949b274d18bd4aa05a',
+    # 2026-12-27.1: Go module proxy redirect path validation fix (420ec3a37).
+    '8efaef92f0e448c8fb775a8e6d4909d9a6a23894b8edaa57279870877fb7b929',
+    # DRAFT 2026-12-27: Graded Go module proxy redirect path validation fix (420ec3a37).
+    '324c8f8c5601c8d517ea343ce18360cde291a3b080fc1a0ed34c2304cbcb62d8',
 })
 
 
 def digest(value):
     return 'sha256:' + hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+
+
+def check_catalog_parity(*, local_digest: str, expected_digest: str | None) -> tuple[bool, str]:
+    """Compare an advertised active catalog, accepting only absent/empty or equal."""
+    if expected_digest and expected_digest != local_digest:
+        return False, 'catalog_digest_mismatch'
+    return True, 'ok'
 
 
 # Catalog JSON is packaged, immutable input. Index every digest on the first
@@ -166,6 +177,10 @@ def _load_support_catalog_cached(catalog_digest=None, *, graded=False):
 def load_support_catalog(catalog_digest=None, *, graded=False):
     cached = _load_packaged_support_catalog(catalog_digest, graded=graded)
     return copy.deepcopy(cached)
+
+
+def active_graded_catalog_digest() -> str:
+    return digest(load_support_catalog(graded=True))
 
 
 _PACKAGED_PUBLIC_CATALOG_LOADER = load_support_catalog

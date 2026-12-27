@@ -13,6 +13,7 @@ import io
 import ipaddress
 import json
 import os
+import posixpath
 import re
 import selectors
 import shlex
@@ -1035,23 +1036,41 @@ def _remaining(deadline):
     return remaining
 
 
-def _download(url, destination, *, hosts, deadline, budget, redirects=3, session=None):
+def _download_redirect_allowed(parsed, prefixes):
+    """Match an off-host redirect using only the literal outbound URL path."""
+    path = parsed.path
+    segments = path.split('/')[1:] if path.startswith('/') else path.split('/')
+    if ('\\' in path or re.search(r'%(?:25|2e|2f|5c)', path, re.IGNORECASE)
+            or any(part in ('', '.', '..') for part in segments)):
+        return False
+    return any(parsed.hostname == host and path.startswith(prefix) and path[len(prefix):]
+               for host, prefix in prefixes)
+
+
+def _download(url, destination, *, hosts, deadline, budget, redirects=3, session=None,
+              redirect_allowed_prefixes=(), _redirect_host=None):
     """HTTPS only; pin validated public IPs to the actual TLS connection.
 
     Ignore proxy/environment configuration. Redirects must satisfy the same host,
-    port and address rules. A DNS rebinding cannot change the connected address.
-    Connect, TLS, read and transient HTTP failures retry on a fresh connection and
-    finally refuse as ``dependency_download_unavailable``.
+    port and address rules unless an explicit redirect prefix admits that hop.
+    A DNS rebinding cannot change the connected address. Connect, TLS, read and
+    transient HTTP failures retry on a fresh connection and finally refuse as
+    ``dependency_download_unavailable``.
     """
     if session is None:
         session = _DownloadSession()
         try:
             return _download(url, destination, hosts=hosts, deadline=deadline, budget=budget,
-                             redirects=redirects, session=session)
+                             redirects=redirects, session=session,
+                             redirect_allowed_prefixes=redirect_allowed_prefixes,
+                             _redirect_host=_redirect_host)
         finally:
             session.close()
     parsed = urlsplit(url)
-    if (parsed.scheme != 'https' or parsed.hostname not in hosts or parsed.username or parsed.password
+    allowed_host = parsed.hostname in hosts or (
+        _redirect_host is not None and parsed.hostname == _redirect_host)
+    if (parsed.scheme != 'https' or not allowed_host
+            or parsed.username is not None or parsed.password is not None
             or parsed.port not in (None, 443) or parsed.fragment):
         raise RuntimeRefusal('dependency_download_destination_refused')
     for attempt in range(1, _DOWNLOAD_ATTEMPTS + 1):
@@ -1069,8 +1088,17 @@ def _download(url, destination, *, hosts, deadline, budget, redirects=3, session
             return location
         if redirects <= 0 or not location:
             raise RuntimeRefusal('dependency_download_redirect_refused')
-        return _download(urljoin(url, location), destination, hosts=hosts, deadline=deadline,
-                         budget=budget, redirects=redirects - 1, session=session)
+        redirect_url = urljoin(url, location)
+        redirected = urlsplit(redirect_url)
+        redirect_host = None
+        if redirected.hostname not in hosts:
+            if not _download_redirect_allowed(redirected, redirect_allowed_prefixes):
+                raise RuntimeRefusal('dependency_download_destination_refused')
+            redirect_host = redirected.hostname
+        return _download(redirect_url, destination, hosts=hosts, deadline=deadline,
+                         budget=budget, redirects=redirects - 1, session=session,
+                         redirect_allowed_prefixes=redirect_allowed_prefixes,
+                         _redirect_host=redirect_host)
 
 
 def _download_once(parsed, destination, *, session, deadline, budget):
@@ -3095,6 +3123,9 @@ def _go_parse_sum(raw):
     return entries
 
 
+_GO_PROXY_REDIRECT_PREFIXES = (('storage.googleapis.com', '/proxy-golang-org-prod/'),)
+
+
 def _go_proxy_url(module, version, suffix):
     return ('https://proxy.golang.org/' + _go_escape(module) + '/@v/'
             + _go_escape(version) + suffix)
@@ -3706,7 +3737,8 @@ def _go_fetch_dependencies(cfg, spec, clean_manifest, raw_locks, artifacts, dead
             target = target_dir / (escaped_version + suffix)
             used += _download(_go_proxy_url(module, version, suffix), target,
                               hosts={'proxy.golang.org'}, deadline=deadline,
-                              budget=budget - used, session=session)
+                              budget=budget - used, session=session,
+                              redirect_allowed_prefixes=_GO_PROXY_REDIRECT_PREFIXES)
         mod_bytes = (target_dir / (escaped_version + '.mod')).read_bytes()
         if _go_hash1([('go.mod', mod_bytes)]) != artifact['mod_h1']:
             raise RuntimeRefusal('dependency_integrity_failed')
