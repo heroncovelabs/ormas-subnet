@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.9 (2026-12-28)
+
+- **Non-fatal informational progress heartbeats (`skeleton.py`):** Informational `renew=False` progress heartbeats (such as `state="verifying"` right before verification/publication) now perform one bounded short retry on transient HTTP `429/500/502/503/504` or transport/network errors (`httpx.RequestError`, `OSError`) and log a warning rather than aborting an otherwise passing solve.
+- **Fail-closed safety preserved:** Dead-lease / authorization refusals (`409` `lease_lost`, `404`, `410`, `401`, `403`, including raw `httpx.HTTPStatusError` on both initial and retry attempts) and all `renew=True` lease renewals remain strictly fail-closed.
+- **Active verifier catalog unchanged:** `sha256:7148cdbb84e01d5f9d347669580cb68d898506d7ee4ef4c217e9929d2fe8057f` (no requalification required for runners already on `v0.0.8`).
+
 ## 0.0.8 — 2026-12-27
 
 - Added Go `proxy.golang.org` 302 redirect allowlist (`storage.googleapis.com` /

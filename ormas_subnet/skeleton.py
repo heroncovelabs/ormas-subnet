@@ -35,7 +35,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
-from httpx import HTTPError
+from httpx import HTTPError, HTTPStatusError, RequestError
 
 from ._trusted_tools import (
     TrustedExecutableUnavailable,
@@ -89,6 +89,13 @@ DEFAULT_HEARTBEAT_S = 90
 # Bound on the exception text written to the local failure log line. The gateway
 # capture allow-list does not carry free text, so this never leaves the process.
 _FAILURE_MESSAGE_MAX = 500
+
+# A renew=False progress event is informational — the renewing heartbeat thread
+# owns the lease — so one short retry recovers a transient gateway blip without
+# delaying verification materially. Only the gateway's transient statuses are
+# retried/swallowed; every other refusal (including lease-dead/auth) propagates.
+_PROGRESS_HEARTBEAT_TRANSIENT_STATUSES = frozenset({429, 500, 502, 503, 504})
+_PROGRESS_HEARTBEAT_RETRY_DELAY_S = 0.25
 
 # `TaskReceipt.model` is optional. Omit it when the solver did not name one.
 # Do not send a synthetic stand-in such as "unknown": a third-party receipt
@@ -1439,6 +1446,8 @@ class MinerSkeleton:
         # cannot interrupt arbitrary user code, only ask it to stop. Cleared at
         # the start of every claimed run.
         self.cancelled = threading.Event()
+        # A renewal request can outlive the bounded join at the end of a lease.
+        self._heartbeat_lock = threading.Lock()
         # Summary of the most recently claimed run (see ``_run_leased_task``).
         # ``None`` until a lease has been claimed and handled at least once, so
         # an idle ``run_once()`` never reports a stale prior run's summary.
@@ -1686,8 +1695,7 @@ class MinerSkeleton:
                 published = self.client.publish_result(draft.task_id, self.config.runner_id,
                     lease.lease_id, source=source, length=length)
             except OrmasGatewayError as exc:
-                if (exc.status_code != 409
-                        or exc.error_type != 'public_publication_attempt_unavailable'):
+                if not self._gateway_conflict(exc, "public_publication_attempt_unavailable"):
                     raise
                 source.seek(0)
                 self.client.heartbeat_task(
@@ -1763,7 +1771,7 @@ class MinerSkeleton:
                         source=source, length=pending['artifact_length'],
                     )
                 except OrmasGatewayError as exc:
-                    if exc.status_code == 409 and exc.error_type == 'lease_lost':
+                    if self._gateway_conflict(exc, "lease_lost"):
                         self.cancelled.set()
                     if exc.status_code is not None and exc.status_code < 500:
                         raise
@@ -1793,10 +1801,10 @@ class MinerSkeleton:
                 or _graded_packet(draft) is None):
             return False
         if self.cancelled.is_set() or (isinstance(exc, OrmasGatewayError)
-                and exc.status_code == 409 and exc.error_type == 'lease_lost'):
+                and self._gateway_conflict(exc, "lease_lost")):
             self.cancelled.set()
             self.last_run['lease_lost'] = True
-            self._acknowledge_public(None)
+            self._acknowledge_public(None, revoked=True)
             return True
         if (not isinstance(exc, OrmasGatewayError) or exc.status_code is None
                 or not 400 <= exc.status_code < 500):
@@ -1872,6 +1880,90 @@ class MinerSkeleton:
     # Heartbeat
     # ------------------------------------------------------------------
 
+    def _emit_progress_heartbeat(
+        self,
+        lease: TaskLease,
+        draft: TaskDraft,
+        *,
+        state: str,
+        sleep: Callable[[float], None] | None = None,
+    ) -> bool:
+        """Emit one informational ``renew=False`` event without risking the lease.
+
+        Returns ``True`` when the gateway accepted the event. A transient
+        gateway status (429/500/502/503/504) or transport error gets exactly
+        one short retry; a second transient failure is logged at WARNING and
+        swallowed so a passing solve still verifies and completes. Explicit
+        lease-dead/auth refusals (409/404/410/401/403) and every other error
+        propagate unchanged: a dead lease must still fail closed. A raw
+        ``httpx.HTTPStatusError`` is a status answer, not a transport error,
+        so it is classified by the same allowlist instead of being swallowed
+        as an ``HTTPError``. Lease renewal (``renew=True``) is untouched —
+        the heartbeat thread owns it.
+        """
+        sleep_fn = time.sleep if sleep is None else sleep
+        event = TaskEvent(
+            lease_id=lease.lease_id,
+            state=state,
+            occurred_at=lease.now,
+            error_category=None,
+        )
+        for attempt in range(2):
+            try:
+                self.client.heartbeat_task(
+                    draft.task_id,
+                    self.config.runner_id,
+                    lease.lease_id,
+                    renew=False,
+                    event=event,
+                )
+                return True
+            except HTTPStatusError as exc:
+                # An injected transport may surface the raw status error
+                # instead of the client's OrmasGatewayError. It is still an
+                # explicit gateway answer: only the transient allowlist is
+                # retried/swallowed; 409/404/410/401/403 fail closed.
+                if exc.response.status_code not in _PROGRESS_HEARTBEAT_TRANSIENT_STATUSES:
+                    raise
+                if attempt == 0:
+                    sleep_fn(_PROGRESS_HEARTBEAT_RETRY_DELAY_S)
+                    continue
+                _LOGGER.warning(
+                    "progress heartbeat %s for task %s failed after retry: "
+                    "gateway %s: %s",
+                    state, draft.task_id, exc.response.status_code, exc,
+                )
+            except OrmasGatewayError as exc:
+                if exc.status_code not in _PROGRESS_HEARTBEAT_TRANSIENT_STATUSES:
+                    raise
+                if attempt == 0:
+                    sleep_fn(_PROGRESS_HEARTBEAT_RETRY_DELAY_S)
+                    continue
+                _LOGGER.warning(
+                    "progress heartbeat %s for task %s failed after retry: "
+                    "gateway %s [%s]: %s",
+                    state, draft.task_id, exc.status_code, exc.error_type, exc.message,
+                )
+            except (RequestError, OSError) as exc:
+                # Transport-only errors (connect/read timeouts, resets, DNS)
+                # never carry a gateway lease verdict, so they are transient.
+                if attempt == 0:
+                    sleep_fn(_PROGRESS_HEARTBEAT_RETRY_DELAY_S)
+                    continue
+                _LOGGER.warning(
+                    "progress heartbeat %s for task %s failed after retry: %s",
+                    state, draft.task_id, exc,
+                )
+        return False
+
+    def _stop_heartbeat(self, stop, heartbeat, state) -> None:
+        # A delayed 409 belongs only to this lease. Retire its state before
+        # the next run can clear and reuse the shared cancellation event.
+        with self._heartbeat_lock:
+            state["retired"] = 1
+        stop.set()
+        heartbeat.join(timeout=5.0)
+
     def _heartbeat_loop(
         self, task_id: str, lease: TaskLease, stop: threading.Event, state: dict[str, int],
     ) -> None:
@@ -1912,12 +2004,14 @@ class MinerSkeleton:
                     task_id, self.config.runner_id, lease.lease_id, renew=True,
                 )
             except OrmasGatewayError as exc:
-                if exc.status_code == 409 and exc.error_type == "lease_lost":
+                if self._gateway_conflict(exc, "lease_lost"):
                     _LOGGER.warning(
                         "lease lost for task %s: gateway %s [%s]: %s",
                         task_id, exc.status_code, exc.error_type, exc.message,
                     )
-                    self.cancelled.set()
+                    with self._heartbeat_lock:
+                        if not state.get("retired"):
+                            self.cancelled.set()
                     return
                 _LOGGER.warning(
                     "heartbeat renewal failed for task %s: gateway %s [%s]: %s",
@@ -2097,6 +2191,7 @@ class MinerSkeleton:
         }
         if status == "awarded":
             record["award_id"] = award_id
+        self._note_reopenable_bid(record, bid)
         state["bids"][bid_id] = record
         state["current"][job_id] = bid_id
         state["pending"] = None
@@ -2142,12 +2237,23 @@ class MinerSkeleton:
                 os.unlink(name)
 
     @staticmethod
-    def _offer_conflict(exc: OrmasGatewayError, message: str) -> bool:
+    def _note_reopenable_bid(record, response):
+        # A losing bid can still win if the first winner lapses. Keep only
+        # explicit evidence from the latest own-bid read, including on restart.
+        if response["status"] == "not_awarded" and response.get("offer_final") is False:
+            record["offer_final"] = False
+        else:
+            record.pop("offer_final", None)
+
+    @staticmethod
+    def _gateway_conflict(exc: OrmasGatewayError, message: str) -> bool:
+        """Match an exact 409 code, including the gateway's conflict_error envelope."""
         return (exc.status_code == 409
                 and (exc.error_type == message
                      or (exc.error_type == "conflict_error" and exc.message == message)))
 
-    def _read_bid(self, state: dict[str, Any], bid_id: str) -> dict[str, Any]:
+    def _read_bid(self, state: dict[str, Any], bid_id: str, *,
+                  queue_award: Mapping[str, Any] | None = None) -> dict[str, Any]:
         bid = state["bids"].get(bid_id)
         if bid is None:
             raise RecoveryRequired("unknown own award bid")
@@ -2159,11 +2265,41 @@ class MinerSkeleton:
                 {"open", "awarded", "not_awarded", "withdrawn", "replaced", "no_capacity",
                  "acceptance_capacity", "award_lapsed"}
                 or (status == "awarded" and (not isinstance(award, str) or not award))
+                # A later award requires a new bid. Even matching queue and
+                # own-bid responses cannot reopen this terminal bid ID.
+                or (bid["status"] == "award_lapsed" and status != "award_lapsed")
                 or (bid["status"] == "awarded" and status != "award_lapsed" and (
                     status != "awarded" or bid.get("award_id") != award))):
             raise RecoveryRequired("invalid own bid status or award identity")
+        if queue_award is not None and status == "award_lapsed":
+            # The gateway may expire an award between the queue and own-bid
+            # reads. Check the saved identity before overwriting its status.
+            job_id = bid["terms"]["job_id"]
+            listed = queue_award.get("award_id")
+            reopenable = bid["status"] == "not_awarded" and bid.get("offer_final") is False
+            if (response.get("offer_final") is not True
+                    or queue_award.get("awarded_to_you") is not True
+                    or not isinstance(listed, str) or not listed.strip()
+                    or queue_award["job_id"] != job_id or state["current"].get(job_id) != bid_id
+                    or (not reopenable and bid["status"] not in {"open", "awarded", "award_lapsed"})
+                    or ((bid["status"] == "awarded" or bid.get("award_id") is not None)
+                        and bid.get("award_id") != listed)
+                    or award not in (None, listed)
+                    or response.get("job_id", job_id) != job_id
+                    or response.get("runner_id", state["runner_id"]) != state["runner_id"]
+                    or response.get("gateway", state["gateway"]) != state["gateway"]):
+                raise RecoveryRequired("queue award bid identity mismatch")
+            # The own-bid payload may omit the award ID after expiry.
+            # Preserve the identity we just checked against the queue.
+            award = listed
+        elif status == "award_lapsed" and bid.get("award_id") is not None:
+            # A later ordinary refresh must not discard or replace it either.
+            if award not in (None, bid["award_id"]):
+                raise RecoveryRequired("invalid own bid status or award identity")
+            award = bid["award_id"]
         bid["status"] = status
         bid["award_id"] = award
+        self._note_reopenable_bid(bid, response)
         self._save_offers(state)
         return bid
 
@@ -2286,7 +2422,13 @@ class MinerSkeleton:
             bid_id = state["current"].get(job_id)
             bid = state["bids"].get(bid_id)
             if entry.get("awarded_to_you"):
-                awarded = self._read_bid(state, entry.get("bid_id"))
+                awarded = self._read_bid(state, entry.get("bid_id"), queue_award=entry)
+                if awarded["status"] == "award_lapsed" and not awarded.get("legacy"):
+                    # Keep the empty-offer claim for other jobs, but neither
+                    # reprice nor accept a lease for this one during this poll.
+                    recovered_jobs.add(job_id)
+                    skipped_jobs.add(job_id)
+                    continue
                 if (awarded["status"] != "awarded" or awarded.get("award_id") != entry.get("award_id")):
                     raise RecoveryRequired("queue award bid identity mismatch")
                 if awarded["terms"]["job_id"] != job_id:
@@ -2311,7 +2453,7 @@ class MinerSkeleton:
                     try:
                         response = self.client.withdraw_offer(bid_id)
                     except OrmasGatewayError as exc:
-                        if not self._offer_conflict(exc, "not_open"):
+                        if not self._gateway_conflict(exc, "not_open"):
                             raise
                         self._read_bid(state, bid_id)
                     else:
@@ -2339,10 +2481,10 @@ class MinerSkeleton:
                     raise  # The gateway may have recorded the POST.
                 state["pending"] = None
                 self._save_offers(state)
-                if self._offer_conflict(exc, "not_offering") and (bid is None or bid.get("legacy")):
+                if self._gateway_conflict(exc, "not_offering") and (bid is None or bid.get("legacy")):
                     legacy_offers.append(offer)
                     continue
-                if self._offer_conflict(exc, "window_closed"):
+                if self._gateway_conflict(exc, "window_closed"):
                     if bid is not None:
                         self._read_bid(state, bid_id)
                     continue
@@ -2805,11 +2947,11 @@ class MinerSkeleton:
                     if self._resolve_graded_artifact_refusal(lease, draft, exc, start):
                         return self._public_recovery.pending() is None
                     if (not isinstance(exc, OrmasGatewayError)
-                            or exc.status_code != 409 or exc.error_type != 'lease_lost'):
+                            or not self._gateway_conflict(exc, "lease_lost")):
                         raise
                     self.cancelled.set()
                     last_run['lease_lost'] = True
-                    self._acknowledge_public(None)
+                    self._acknowledge_public(None, revoked=True)
                     return True
                 capture = pending['capture']
                 self._freeze_public_completion(lease, result_ref, result, capture, graded=graded)
@@ -2841,11 +2983,10 @@ class MinerSkeleton:
                 )
                 self._public_recovery.acknowledge()
                 return True
-            self._acknowledge_public(response)
+            self._acknowledge_public(response, revoked=last_run["lease_lost"])
             return self._public_recovery.pending() is None
         finally:
-            stop.set()
-            heartbeat.join(timeout=5.0)
+            self._stop_heartbeat(stop, heartbeat, state)
             last_run['renewals'] = state.get('renewals', 0)
             if self.cancelled.is_set():
                 last_run['lease_lost'] = True
@@ -2877,12 +3018,12 @@ class MinerSkeleton:
             self._public_recovery.freeze(receipt=receipt, terminal=terminal, capture=capture)
         return receipt, terminal
 
-    def _acknowledge_public(self, response):
+    def _acknowledge_public(self, response, *, revoked=False):
         if self._public_recovery is None or self._public_recovery.pending() is None:
             return
-        if self.cancelled.is_set():
-            # The gateway explicitly revoked this lease. Retain a tombstone so
-            # it can never trigger another local solver execution.
+        # A concurrent heartbeat refusal cannot acknowledge a completion.
+        # Settling replies still replay. Every terminal receipt needs validation.
+        if response is None and revoked:
             self._public_recovery.acknowledge()
         elif isinstance(response, Mapping) and response.get('status') in {'done', 'failed'}:
             receipt = response.get('receipt')
@@ -2970,18 +3111,9 @@ class MinerSkeleton:
                 # "no completion is attempted on a dead lease").
                 return
 
-            self.client.heartbeat_task(
-                draft.task_id,
-                self.config.runner_id,
-                lease.lease_id,
-                renew=False,
-                event=TaskEvent(
-                    lease_id=lease.lease_id,
-                    state="verifying",
-                    occurred_at=lease.now,
-                    error_category=None,
-                ),
-            )
+            # Informational only: a transient blip here must not abort a passing
+            # solve. Explicit lease-dead/auth refusals still propagate.
+            self._emit_progress_heartbeat(lease, draft, state="verifying")
 
             verify_launch_errors: list[OSError] = []
             verify_exit_code = _run_verify_command(
@@ -3048,10 +3180,9 @@ class MinerSkeleton:
                 if isinstance(receipt_wire, Mapping):
                     last_run["settlement"] = receipt_wire.get("settlement")
             self.last_run = last_run
-            self._acknowledge_public(response)
+            self._acknowledge_public(response, revoked=last_run["lease_lost"])
         finally:
-            stop.set()
-            heartbeat.join(timeout=5.0)
+            self._stop_heartbeat(stop, heartbeat, state)
             last_run["renewals"] = state.get("renewals", 0)
             if self.cancelled.is_set():
                 last_run["lease_lost"] = True
@@ -3106,8 +3237,9 @@ class MinerSkeleton:
                     "error_type": exc.error_type,
                     "message": exc.message,
                 }
-                if exc.status_code == 409 and exc.error_type == "lease_lost":
+                if self._gateway_conflict(exc, "lease_lost"):
                     self.cancelled.set()
+                    last_run["lease_lost"] = True
                     return None
                 terminal_refusal = (
                     exc.status_code is not None
