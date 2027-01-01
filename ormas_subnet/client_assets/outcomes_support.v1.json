@@ -87,7 +87,7 @@
         "output_bytes": 1048576,
         "max_files": 10000,
         "max_bytes": 67108864,
-        "source_max_bytes": 134217728
+        "source_max_bytes": 536870912
       },
       "verifier_class": "pytest-behavioral-v1",
       "build_system": "pytest",
@@ -146,7 +146,7 @@
         "output_bytes": 1048576,
         "max_files": 10000,
         "max_bytes": 67108864,
-        "source_max_bytes": 134217728
+        "source_max_bytes": 536870912
       },
       "verifier_class": "node-behavioral-v1",
       "build_system": "npm",
@@ -205,7 +205,7 @@
         "output_bytes": 1048576,
         "max_files": 10000,
         "max_bytes": 67108864,
-        "source_max_bytes": 134217728
+        "source_max_bytes": 536870912
       },
       "verifier_class": "node-behavioral-v1",
       "build_system": "pnpm",
@@ -264,7 +264,7 @@
         "output_bytes": 1048576,
         "max_files": 10000,
         "max_bytes": 67108864,
-        "source_max_bytes": 134217728
+        "source_max_bytes": 536870912
       },
       "verifier_class": "go-behavioral-v1",
       "build_system": "go",
@@ -465,7 +465,7 @@
         "output_bytes": 1048576,
         "max_files": 10000,
         "max_bytes": 67108864,
-        "source_max_bytes": 134217728
+        "source_max_bytes": 536870912
       },
       "verifier_class": "pytest-behavioral-v1",
       "build_system": "pytest",
@@ -524,7 +524,7 @@
         "output_bytes": 1048576,
         "max_files": 10000,
         "max_bytes": 67108864,
-        "source_max_bytes": 134217728
+        "source_max_bytes": 536870912
       },
       "verifier_class": "rust-behavioral-v1",
       "build_system": "cargo",
@@ -552,5 +552,5 @@
       }
     }
   ],
-  "verifier_compiler_sha256": "8efaef92f0e448c8fb775a8e6d4909d9a6a23894b8edaa57279870877fb7b929"
+  "verifier_compiler_sha256": "cbd698f3e42f1809b6ad170c8b892a169aaa566e50b4afd30b9e09e80c96fab3"
 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.10 (2027-01-01)
+
+- **Active Graded verifier catalog (`sha256:4d4b4301...`):** Raised repository `source_max_bytes` from 128 MiB (`134217728`) to 512 MiB (`536870912`) across all OCI verifier profiles (`linux-python-pytest-v1`, `linux-python-pytest-311-v1`, `linux-node-test-v1`, `linux-node-pnpm-test-v1`, `linux-go-test-v1`, `linux-cargo-test-v1`). Updated the active Graded support catalog to `sha256:4d4b4301fda4a428412be3aef4a214a77e77036ff53c73b70a83cb0d34074761` (compiler `4ef4ea603b8585de...`) and the legacy standard catalog to `sha256:8b80cc137ca97a8fc0118c011906d3afe00b64cb8dc2ba6cefe77c9c35fbdead` (compiler `cbd698f3e42f1809...`).
+- **Archived prior Graded catalog (`sha256:7148cdbb...`):** Archived the `2026-12-27.1` Graded catalog (`sha256:7148cdbb84e01d5f9d347669580cb68d898506d7ee4ef4c217e9929d2fe8057f`) and verifier runtime (`324c8f8c5601c8d5`) in `outcomes_support_history/` so in-flight jobs and frozen packets continue validating cleanly.
+- **Upgrade (public-repo miners):** Drain active leases and awards, run `pip install --upgrade git+https://github.com/heroncovelabs/ormas-subnet@v0.0.10` (or re-run `curl -fsSL https://ormas.ai/install.sh | bash`), restart the runner so self-serve qualification runs against `sha256:4d4b4301...`, and verify with `ormas-miner doctor`. Private-repo host kit pin (`nitro-host-kit-0.0.19.4-b604c8740b00`) is unchanged in this release.
+
 ## 0.0.9 (2026-12-28)
 
 - **Non-fatal informational progress heartbeats (`skeleton.py`):** Informational `renew=False` progress heartbeats (such as `state="verifying"` right before verification/publication) now perform one bounded short retry on transient HTTP `429/500/502/503/504` or transport/network errors (`httpx.RequestError`, `OSError`) and log a warning rather than aborting an otherwise passing solve.

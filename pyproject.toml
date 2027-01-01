@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ormas-subnet"
-version = "0.0.9"
+version = "0.0.10"
 description = "Ormas miner protocol, thin client library, and reference miner skeleton"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -34,6 +34,12 @@ line-length = 100
 [tool.ruff.lint]
 # Pin the rule set so CI and local runs agree regardless of ruff version.
 select = ["E4", "E7", "E9", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+# Byte-pinned verifier runtime compilers whose SHA-256 digests are anchored in support catalogs.
+"ormas_subnet/verifier_runtime.py" = ["E402", "F401"]
+"ormas_subnet/graded_verifier_runtime.py" = ["E402", "F401"]
+"ormas_subnet/client_assets/outcomes_support_history/*.py" = ["E402", "F401"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

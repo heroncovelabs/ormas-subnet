@@ -99,6 +99,9 @@ _ACTIVE_VERIFIER_COMPILERS = frozenset({
     '8efaef92f0e448c8fb775a8e6d4909d9a6a23894b8edaa57279870877fb7b929',
     # DRAFT 2026-12-27: Graded Go module proxy redirect path validation fix (420ec3a37).
     '324c8f8c5601c8d517ea343ce18360cde291a3b080fc1a0ed34c2304cbcb62d8',
+    # 2027-01-01: 512 MiB repository source cap across OCI verifier profiles.
+    'cbd698f3e42f1809b6ad170c8b892a169aaa566e50b4afd30b9e09e80c96fab3',
+    '4ef4ea603b8585de3909c897e516f82a6c423ea40ce63e724c8fb91bd269d2ce',
 })
 
 

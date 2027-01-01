@@ -2146,7 +2146,7 @@ def _validate_config(cfg):
                 'linux-node-test-v1', 'linux-node-pnpm-test-v1', 'linux-go-test-v1', 'linux-cargo-test-v1'}:
         # --- graded plain-command mode: end pytest-source-limit ---
             raise RuntimeRefusal('invalid_runtime_limits')
-        bounds['source_max_bytes'] = 134217728
+        bounds['source_max_bytes'] = 536870912
     if not isinstance(limits, dict) or set(limits) != set(bounds):
         raise RuntimeRefusal("invalid_runtime_limits")
     if any(type(limits[k]) is not int or not 1 <= limits[k] <= maximum for k, maximum in bounds.items()):

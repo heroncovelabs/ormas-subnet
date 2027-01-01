@@ -28,7 +28,7 @@ from .validator import (
     make_ed25519_signer,
 )
 
-__version__ = "0.0.9"
+__version__ = "0.0.10"
 
 __all__ = [
     "__version__",
